@@ -16,7 +16,8 @@ import numpy as np
 import swanlab
 import torch
 import torch.distributed as dist
-from swanlab.toolkit.callback import SwanKitCallback
+import yaml
+from swanlab import Callback
 from test_release import CASES, build_run
 
 from pondera.chess.merge import MergeDictionary
@@ -720,16 +721,16 @@ checkpoint_keep_last = 2
         self.assertIn("val_loss", result["history"][-1])
 
     def test_swanlab_offline_tracking(self):
-        events = []
-        architectures = []
+        events = {}
 
-        class Recorder(SwanKitCallback):
-            def __str__(self):
+        class Recorder(Callback):
+            @property
+            def name(self):
                 return "training-event-recorder"
 
-            def on_log(self, data, step, *args, **kwargs):
-                events.append((data.copy(), step))
-                architectures.append(swanlab.config["arch"])
+            def on_scalar_flush(self, scalar_records, *args, **kwargs):
+                for record in scalar_records:
+                    events.setdefault(record.step, {})[record.key] = record.value.number
 
         config = self.config(2)
         model_config = dict(
@@ -741,7 +742,7 @@ checkpoint_keep_last = 2
         os.environ["SWANLAB_MODE"] = "offline"
         output = self.root / "tracked"
         try:
-            swanlab.register_callbacks([Recorder()])
+            swanlab.merge_callbacks([Recorder()])
             train(
                 PonderaModel(**model_config),
                 model_config,
@@ -756,21 +757,32 @@ checkpoint_keep_last = 2
                 os.environ.pop("SWANLAB_MODE", None)
             else:
                 os.environ["SWANLAB_MODE"] = previous_mode
-        self.assertEqual([step for _, step in events], [1, 2])
+        self.assertEqual(sorted(events), [1, 2])
         # Every update is telemetered; validation enriches the validating step
         # with the development and internal series, and every value is finite.
-        sections = [{key.split("/")[0] for key in data} for data, _ in events]
-        self.assertEqual(sections, [{"training"}, {"training", "development", "internal"}])
-        self.assertTrue(
-            all(math.isfinite(value) for data, _ in events for value in data.values())
+        sections = [
+            {key.split("/")[0] for key in events[step]} for step in sorted(events)
+        ]
+        self.assertEqual(
+            sections, [{"training"}, {"training", "development", "internal"}]
         )
-        self.assertEqual(architectures, ["pondera", "pondera"])
+        self.assertTrue(
+            all(
+                math.isfinite(value)
+                for data in events.values()
+                for value in data.values()
+            )
+        )
         local_config = json.loads((output / "config.json").read_text())
         self.assertEqual(local_config["arch"], "pondera")
         state = torch.load(output / "checkpoint.pth", weights_only=True)
         self.assertIsInstance(state["swanlab_run_id"], str)
         self.assertTrue(state["swanlab_run_id"])
-        artifacts = list((output / "swanlog").glob("run-*/backup.swanlab"))
+        run_dirs = list((output / "swanlog").glob("run-*"))
+        self.assertTrue(run_dirs)
+        tracked_config = yaml.safe_load((run_dirs[0] / "files" / "config.yaml").read_text())
+        self.assertEqual(tracked_config["arch"]["value"], "pondera")
+        artifacts = list((output / "swanlog").glob("run-*/run-*.swanlab"))
         self.assertTrue(artifacts)
         self.assertGreater(artifacts[0].stat().st_size, 0)
 

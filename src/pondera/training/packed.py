@@ -444,14 +444,14 @@ def train(
         logdir.mkdir(exist_ok=True)
         tracker = swanlab.init(
             project=track_project,
-            experiment_name=output_dir.name if track_name is None else track_name,
+            name=output_dir.name if track_name is None else track_name,
             group=track_group,
             config=run_config,
-            logdir=logdir,
+            log_dir=str(logdir),
             id=swanlab_run_id,
             resume="allow",
         )
-        swanlab_run_id = tracker.public.run_id
+        swanlab_run_id = tracker.id
     if rank == 0:
         (output_dir / "config.json").write_text(json.dumps(run_config, indent=2) + "\n")
     history = []
@@ -605,6 +605,7 @@ def train(
             if tracker is not None:
                 values = {
                     "training/nll": record["loss"],
+                    "training/batch_tokens": record["tokens"],
                     "training/tokens_per_second": record["tokens_per_second"],
                     "training/muon_lr": record["muon_lr"],
                     "training/adamw_lr": record["adamw_lr"],
