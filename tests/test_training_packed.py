@@ -780,7 +780,9 @@ checkpoint_keep_last = 2
         self.assertTrue(state["swanlab_run_id"])
         run_dirs = list((output / "swanlog").glob("run-*"))
         self.assertTrue(run_dirs)
-        tracked_config = yaml.safe_load((run_dirs[0] / "files" / "config.yaml").read_text())
+        tracked_config = yaml.safe_load(
+            (run_dirs[0] / "files" / "config.yaml").read_text()
+        )
         self.assertEqual(tracked_config["arch"]["value"], "pondera")
         artifacts = list((output / "swanlog").glob("run-*/run-*.swanlab"))
         self.assertTrue(artifacts)
