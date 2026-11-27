@@ -274,8 +274,6 @@ class PonderaModel(nn.Module):
                 None, (*sources, *previous), bias=bias
             )
         read = self.depth_reads[position - 1]
-        if self.loop_exit_reads is not None:
-            return read(None, sources)
         if not previous:
             return read(residual, sources)
         earlier = sum(value for value, _ in previous)
@@ -507,10 +505,13 @@ class PonderaModel(nn.Module):
                     count - 1,
                     has_previous=bool(previous),
                 )
-                residual = group_start = self.loop_exit_reads[segment_key](
+                residual = self.loop_exit_reads[segment_key](
                     None, (*entry_sources, *deltas, *previous), bias=exit_bias
                 )
-                sources = (*entry_sources, summarize(residual))
+                # Re-anchor on the exit read's value: the coda resumes
+                # residual-preserving reads from this fresh base, outside the loop.
+                group_start = residual
+                sources = (summarize(residual),)
             elif gated and previous:
                 merged = self.loop_exit_messages[segment_key](residual, previous)
                 if self.depth_reads:
