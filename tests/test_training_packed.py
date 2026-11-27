@@ -740,18 +740,24 @@ checkpoint_keep_last = 2
                 architectures.append(swanlab.config["arch"])
 
         config = self.config(2)
+        model_config = dict(
+            self.model_config,
+            block_attn_res=True,
+            segments=[{"blocks": ["softmax"], "repeat": 2}],
+        )
         previous_mode = os.environ.get("SWANLAB_MODE")
         os.environ["SWANLAB_MODE"] = "offline"
         output = self.root / "tracked"
         try:
             swanlab.register_callbacks([Recorder()])
-            result = train(
-                PonderaModel(**self.model_config),
-                self.model_config,
+            train(
+                PonderaModel(**model_config),
+                model_config,
                 self.root / "packed",
                 config,
                 output,
                 track=True,
+                validation_internals=True,
             )
         finally:
             if previous_mode is None:
@@ -759,7 +765,13 @@ checkpoint_keep_last = 2
             else:
                 os.environ["SWANLAB_MODE"] = previous_mode
         self.assertEqual([step for _, step in events], [1, 2])
-        self.assertEqual([data for data, _ in events], result["history"])
+        # Every update is telemetered; validation enriches the validating step
+        # with the development and internal series, and every value is finite.
+        sections = [{key.split("/")[0] for key in data} for data, _ in events]
+        self.assertEqual(sections, [{"training"}, {"training", "development", "internal"}])
+        self.assertTrue(
+            all(math.isfinite(value) for data, _ in events for value in data.values())
+        )
         self.assertEqual(architectures, ["pondera", "pondera"])
         local_config = json.loads((output / "config.json").read_text())
         self.assertEqual(local_config["arch"], "pondera")

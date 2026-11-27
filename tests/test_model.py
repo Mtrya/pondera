@@ -192,7 +192,7 @@ class ModelTests(unittest.TestCase):
         finally:
             detach(self.model)
         # The key names are the contract consumed by the training history and
-        # the SwanLab monitor.
+        # the SwanLab panel.
         for key in (
             "residual/embedding",
             "residual/seg1/entry",

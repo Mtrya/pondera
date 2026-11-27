@@ -34,7 +34,7 @@ from pondera.data.packing import (
     select_documents,
 )
 from pondera.models import PonderaModel
-from pondera.models.internals import Internals, attach, detach
+from pondera.models.internals import Internals, attach, dashboard, detach
 from pondera.training.config import DEFAULT_CONFIG_PATH, TrainConfig, load_config
 from pondera.training.muon import build_optimizers
 
@@ -313,6 +313,9 @@ def train(
     device="cpu",
     track=True,
     *,
+    track_project="pondera-model-arch",
+    track_name=None,
+    track_group=None,
     stop_after_update=None,
     validation_internals=False,
     validation_document_steps=(),
@@ -452,8 +455,9 @@ def train(
         logdir = output_dir / "swanlog"
         logdir.mkdir(exist_ok=True)
         tracker = swanlab.init(
-            project="pondera-model-arch",
-            experiment_name=output_dir.name,
+            project=track_project,
+            experiment_name=output_dir.name if track_name is None else track_name,
+            group=track_group,
             config=run_config,
             logdir=logdir,
             id=swanlab_run_id,
@@ -612,10 +616,17 @@ def train(
                 record["validation_seconds"] = time.monotonic() - validation_started
             history.append(record)
             if tracker is not None:
-                tracker.log(
-                    {key: value for key, value in record.items() if key != "internals"},
-                    step=update,
-                )
+                values = {
+                    "training/nll": record["loss"],
+                    "training/tokens_per_second": record["tokens_per_second"],
+                    "training/muon_lr": record["muon_lr"],
+                    "training/adamw_lr": record["adamw_lr"],
+                }
+                if "val_loss" in record:
+                    values["development/full_document_nll"] = record["val_loss"]
+                if "internals" in record:
+                    values.update(dashboard(record["internals"]))
+                tracker.log(values, step=update)
             if history_log is not None:
                 history_log.write(json.dumps(record) + "\n")
                 print(json.dumps(record), flush=True)
@@ -682,6 +693,9 @@ def main():
     parser.add_argument("--validation-document-steps", nargs="+", type=int, default=())
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--track", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--track-project", default="pondera-model-arch")
+    parser.add_argument("--track-name", default=None)
+    parser.add_argument("--track-group", default=None)
     args = parser.parse_args()
     model_settings, config = load_config(args.config)
     if args.max_presented_documents is not None:
@@ -701,6 +715,9 @@ def main():
         resume=args.resume,
         device=args.device,
         track=args.track,
+        track_project=args.track_project,
+        track_name=args.track_name,
+        track_group=args.track_group,
         stop_after_update=args.stop_after_update,
         validation_internals=args.validation_internals,
         validation_document_steps=args.validation_document_steps,

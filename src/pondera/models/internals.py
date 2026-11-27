@@ -1,5 +1,7 @@
 """Model-internal measurements from one validation batch."""
 
+import math
+
 import torch
 
 
@@ -53,3 +55,23 @@ def detach(model):
         read.internals = None
     for block in model.blocks:
         block.attention.internals = None
+
+
+def dashboard(record):
+    """Flat panel metrics for one validation record's internals."""
+    values = {}
+    exported = {}
+    for key, value in record.get("metrics", {}).items():
+        parts = key.split("/")
+        if key.startswith("residual/") and parts[-1] == "entry":
+            values["internal/cross_pass_group_rms/loop_entry"] = value
+        elif key.startswith("residual/") and "exit" in parts:
+            label = f"internal/loop_exit_rms/pass_{parts[2][4:]}"
+            values[f"{label}_p99" if parts[-1] == "token_rms_p99" else label] = value
+        elif key.startswith("delta/"):
+            exported.setdefault(parts[2], []).append(value)
+    for pass_key, group in exported.items():
+        values[f"internal/cross_pass_group_rms/pass_{pass_key[4:]}_exported_groups"] = (
+            math.sqrt(sum(value**2 for value in group) / len(group))
+        )
+    return values
