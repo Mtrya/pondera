@@ -191,8 +191,8 @@ class ModelTests(unittest.TestCase):
             report = internals.report()
         finally:
             detach(self.model)
-        # The key names are the contract consumed by the training history and
-        # the SwanLab panel.
+        # The key names are the contract consumed by the per-update records
+        # and the SwanLab panel.
         for key in (
             "residual/embedding",
             "residual/seg1/entry",

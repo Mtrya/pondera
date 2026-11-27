@@ -278,9 +278,9 @@ def save_training_checkpoint(
             candidate.unlink()
 
 
-def _open_history(path, update):
-    """Discard reports and history after the checkpoint."""
-    for report in path.parent.glob("validation-*"):
+def _prune_validation_reports(path, update):
+    """Discard validation reports after the checkpoint."""
+    for report in path.glob("validation-*"):
         step = report.name.removeprefix("validation-")
         if (
             step.isascii()
@@ -289,18 +289,6 @@ def _open_history(path, update):
             and report.is_dir()
         ):
             shutil.rmtree(report)
-    handle = path.open("a+", buffering=1)
-    handle.seek(0)
-    while True:
-        position = handle.tell()
-        line = handle.readline()
-        if not line:
-            break
-        if not line.endswith("\n") or json.loads(line)["update"] > update:
-            handle.seek(position)
-            handle.truncate()
-            break
-    return handle
 
 
 def train(
@@ -467,9 +455,8 @@ def train(
     if rank == 0:
         (output_dir / "config.json").write_text(json.dumps(run_config, indent=2) + "\n")
     history = []
-    history_log = (
-        _open_history(output_dir / "history.jsonl", update) if rank == 0 else None
-    )
+    if rank == 0:
+        _prune_validation_reports(output_dir, update)
     batch_stream = packed_batch_indices(
         documents,
         indices,
@@ -627,8 +614,7 @@ def train(
                 if "internals" in record:
                     values.update(dashboard(record["internals"]))
                 tracker.log(values, step=update)
-            if history_log is not None:
-                history_log.write(json.dumps(record) + "\n")
+            if rank == 0:
                 print(json.dumps(record), flush=True)
             if (
                 rank == 0
@@ -661,8 +647,6 @@ def train(
                 swanlab_run_id=swanlab_run_id,
             )
     finally:
-        if history_log is not None:
-            history_log.close()
         if tracker is not None:
             tracker.finish()
     if world_size > 1:

@@ -45,6 +45,14 @@ MODEL = dict(
 )
 
 
+def _stdout_records(stdout):
+    return [
+        json.loads(line)
+        for line in stdout.splitlines()
+        if line.startswith('{"update": ')
+    ]
+
+
 def _ddp_worker(rank, store, packed, model_config, output, config, runs):
     dist.init_process_group(
         "gloo",
@@ -61,7 +69,7 @@ def _ddp_worker(rank, store, packed, model_config, output, config, runs):
             model = PonderaModel(**model_config)
             config.updates = updates
             config.checkpoint_every = 1
-            train(
+            result = train(
                 model,
                 model_config,
                 packed,
@@ -73,6 +81,10 @@ def _ddp_worker(rank, store, packed, model_config, output, config, runs):
                 validation_internals=True,
                 validation_document_steps=(1, 2),
             )
+            if rank == 0:
+                (output / name / "result.json").write_text(
+                    json.dumps(result["history"])
+                )
     finally:
         dist.destroy_process_group()
 
@@ -308,12 +320,12 @@ checkpoint_keep_last = 2
         full = self.root / "full"
         partial = self.root / "partial"
         self.write_training_recipe(recipe)
-        result = self.run_training_command(recipe, full)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        result = self.run_training_command(
+        full_result = self.run_training_command(recipe, full)
+        self.assertEqual(full_result.returncode, 0, full_result.stderr)
+        partial_result = self.run_training_command(
             recipe, partial, full / "checkpoint-00000001.pth"
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(partial_result.returncode, 0, partial_result.stderr)
         expected = torch.load(full / "checkpoint.pth", weights_only=True)
         actual = torch.load(partial / "checkpoint.pth", weights_only=True)
         self.assertEqual(actual["arch"], "pondera")
@@ -346,14 +358,8 @@ checkpoint_keep_last = 2
             json.loads((partial / "config.json").read_text())["train_config"],
             actual["train_config"],
         )
-        reference_history = [
-            json.loads(line)
-            for line in (full / "history.jsonl").read_text().splitlines()
-        ]
-        resumed_history = [
-            json.loads(line)
-            for line in (partial / "history.jsonl").read_text().splitlines()
-        ]
+        reference_history = _stdout_records(full_result.stdout)
+        resumed_history = _stdout_records(partial_result.stdout)
         self.assertEqual(
             [record["loss"] for record in resumed_history],
             [record["loss"] for record in reference_history[1:]],
@@ -369,13 +375,6 @@ checkpoint_keep_last = 2
         )
         result = self.run_training_command(recipe, partial, partial / "checkpoint.pth")
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(
-            [
-                json.loads(line)
-                for line in (partial / "history.jsonl").read_text().splitlines()
-            ],
-            resumed_history,
-        )
 
     def test_checkpoint_retention_and_resume_from_an_older_update(self):
         config = self.config(5)
@@ -719,13 +718,6 @@ checkpoint_keep_last = 2
         losses = [record["loss"] for record in result["history"]]
         self.assertLess(losses[-1], losses[0])
         self.assertIn("val_loss", result["history"][-1])
-        streamed = [
-            json.loads(line)
-            for line in (self.root / "train-out" / "history.jsonl")
-            .read_text()
-            .splitlines()
-        ]
-        self.assertEqual(streamed, result["history"])
 
     def test_swanlab_offline_tracking(self):
         events = []
@@ -820,11 +812,6 @@ checkpoint_keep_last = 2
                 ):
                     for field in ("loss", "muon_lr", "adamw_lr"):
                         self.assertAlmostEqual(actual[field], expected[field], places=5)
-                streamed = [
-                    json.loads(line)
-                    for line in (output / "history.jsonl").read_text().splitlines()
-                ]
-                self.assertEqual(streamed, resumed["history"])
                 resumed_state = torch.load(output / "checkpoint.pth", weights_only=True)
                 for key, value in reference_state["model_state_dict"].items():
                     torch.testing.assert_close(
@@ -981,8 +968,8 @@ checkpoint_keep_last = 2
                         track=False,
                     )
 
-    def test_history_follows_checkpoint_on_same_directory_resume(self):
-        output = self.root / "history-resume"
+    def test_resume_discards_validation_reports_after_checkpoint(self):
+        output = self.root / "report-resume"
         train(
             self.make_model(),
             self.model_config,
@@ -1007,10 +994,6 @@ checkpoint_keep_last = 2
             validation_document_steps=(2, 3),
         )
         self.assertTrue((output / "validation-00000003" / "summary.json").is_file())
-        history_path = output / "history.jsonl"
-        expected = [
-            json.loads(line)["loss"] for line in history_path.read_text().splitlines()
-        ]
         train(
             self.make_model(),
             self.model_config,
@@ -1024,23 +1007,6 @@ checkpoint_keep_last = 2
         self.assertEqual(first_report.read_text(), initial_summary)
         self.assertTrue((output / "validation-00000002" / "documents.jsonl").is_file())
         self.assertFalse((output / "validation-00000003").exists())
-        records = [json.loads(line) for line in history_path.read_text().splitlines()]
-        self.assertEqual([record["update"] for record in records], [1, 2, 3])
-        self.assertEqual([record["loss"] for record in records], expected)
-        with history_path.open("a") as handle:
-            handle.write('{"update":')
-        train(
-            self.make_model(),
-            self.model_config,
-            self.root / "packed",
-            self.config(4),
-            output,
-            resume=output / "checkpoint.pth",
-            track=False,
-        )
-        records = [json.loads(line) for line in history_path.read_text().splitlines()]
-        self.assertEqual([record["update"] for record in records], [1, 2, 3, 4])
-        self.assertEqual([record["loss"] for record in records[:3]], expected)
 
     def test_fractional_presentations_and_resume(self):
         documents = PackedDocuments(self.root / "packed")
@@ -1122,7 +1088,7 @@ checkpoint_keep_last = 2
                 track=False,
                 validation_document_steps=(1,),
             )
-        self.assertFalse((rejected / "history.jsonl").exists())
+        self.assertFalse((rejected / "progress.json").exists())
 
     def test_update_stop_keeps_schedule_and_paired_validation(self):
         documents = PackedDocuments(self.root / "packed")
@@ -1232,10 +1198,7 @@ checkpoint_keep_last = 2
         )
         actual = []
         for name in ("partial", "resumed"):
-            rows = [
-                json.loads(line)
-                for line in (output / name / "history.jsonl").read_text().splitlines()
-            ]
+            rows = json.loads((output / name / "result.json").read_text())
             actual.extend(rows[:1] if name == "partial" else rows)
         expected = reference["history"]
         self.assertEqual(len(actual), len(expected))
@@ -1321,10 +1284,7 @@ checkpoint_keep_last = 2
         expected = torch.load(root / "reference" / "checkpoint.pth", weights_only=True)
         self.assertEqual(actual["micro_step"], batches)
         self.assertEqual(actual["presented_documents"], len(indices))
-        observed = [
-            json.loads(line)
-            for line in (output / "full" / "history.jsonl").read_text().splitlines()
-        ]
+        observed = json.loads((output / "full" / "result.json").read_text())
         self.assertEqual(len(observed), reference["updates"])
         for record, wanted in zip(observed, reference["history"]):
             for field in (
