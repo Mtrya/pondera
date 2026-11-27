@@ -19,14 +19,16 @@ class DepthRead(nn.Module):
         self.internals = None
         self.internals_position = 0
 
-    def forward(self, residual, sources):
+    def forward(self, residual, sources, *, bias=None):
         query = (self.query * self.key_gain).float().unsqueeze(0)
-        if self.training and query.device.type == "npu" and len(sources) <= 6:
+        if self.training and self.internals is None and query.device.type == "npu":
             from pondera.models._depth_read_triton import depth_read
 
-            # The group increments telescope to the residual. Scaling the mean by
-            # the number of sources gives the same read with a fused backward.
-            return len(sources) * depth_read(sources, query)
+            if bias is not None:
+                bias = bias.float().contiguous()
+            read = depth_read(sources, query, bias)
+            # Scaling the mean recovers the residual read when its sources telescope.
+            return read if residual is None else len(sources) * read
         with torch.autocast(query.device.type, enabled=False):
             scores = torch.stack(
                 [
@@ -35,6 +37,8 @@ class DepthRead(nn.Module):
                 ],
                 dim=-1,
             )
+            if bias is not None:
+                scores = scores + bias
         probs = scores.softmax(dim=-1)
         if self.internals is not None:
             key = f"read/pos{self.internals_position}/pass{self.internals.pass_index}"
@@ -42,6 +46,11 @@ class DepthRead(nn.Module):
             # a uniform read of n sources reports n effective sources.
             self.internals.mean(f"{key}/max_prob", probs.max(dim=-1).values)
             self.internals.mean(f"{key}/effective", probs.square().sum(-1).reciprocal())
+        if residual is None:
+            return sum(
+                value * prob.unsqueeze(-1)
+                for (value, _), prob in zip(sources, probs.unbind(-1), strict=True)
+            )
         # Unit weights reconstruct the trained residual with its original addition order.
         weights = (len(sources) * probs - 1).unbind(-1)
         for (value, _), weight in zip(sources, weights, strict=True):

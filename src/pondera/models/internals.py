@@ -39,22 +39,26 @@ class Internals:
 
 
 def attach(model, internals):
-    """Collect the next model forward, including its depth and KDA reads."""
+    """Collect the next model forward, including depth reads and loop messages."""
     model.internals = internals
-    for index, read in enumerate(model.depth_reads, 1):
+    for read in model.depth_reads:
         read.internals = internals
-        read.internals_position = index
+    if model.loop_exit_reads is not None:
+        for read in model.loop_exit_reads.values():
+            read.internals = internals
+    if model.loop_messages is not None:
+        for messages in model.loop_messages.values():
+            for message in messages:
+                message.internals = internals
+        for message in model.loop_exit_messages.values():
+            message.internals = internals
     for index, block in enumerate(model.blocks, 1):
         block.attention.internals = internals
         block.attention.internals_name = f"lay{index:02d}"
 
 
 def detach(model):
-    model.internals = None
-    for read in model.depth_reads:
-        read.internals = None
-    for block in model.blocks:
-        block.attention.internals = None
+    attach(model, None)
 
 
 def dashboard(record):

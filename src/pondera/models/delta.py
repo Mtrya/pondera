@@ -89,7 +89,7 @@ def delta_attention(
 
 
 class KimiDeltaAttention(RecurrentAttention):
-    def __init__(self, hidden_size, num_heads, num_kv_heads):
+    def __init__(self, hidden_size, num_heads, num_kv_heads, passes: int = 1):
         super().__init__(hidden_size, num_heads)
         self.beta = nn.Linear(hidden_size, num_heads, bias=False)
         self.decay = nn.Sequential(
@@ -105,15 +105,56 @@ class KimiDeltaAttention(RecurrentAttention):
             torch.empty(hidden_size).uniform_(math.log(0.001), math.log(0.1))
         )
         self.dt_bias = nn.Parameter(dt + (-torch.expm1(-dt)).log())
+        if passes > 1:
+            self.pass_A_log = nn.ParameterList(
+                nn.Parameter(self.A_log.detach().clone()) for _ in range(passes - 1)
+            )
+            self.pass_dt_bias = nn.ParameterList(
+                nn.Parameter(self.dt_bias.detach().clone()) for _ in range(passes - 1)
+            )
         self.norm_output = RMSNorm(self.head_dim, eps=1e-5)
         self.o = nn.Linear(hidden_size, hidden_size, bias=False)
         self.internals = None
         self.internals_name = "lay?"
 
-    def _memory(self, vectors, x, prepared, cache=None, output_final_state=False):
+    def forward(self, x, prepared, pass_index: int = 0):
+        if pass_index == 0:
+            return super().forward(x, prepared)
+        output, _ = self._memory(
+            self._project(x, prepared), x, prepared, pass_index=pass_index
+        )
+        return self._output(x, output)
+
+    def forward_cached(self, x, cu_seqlens, cache=None, pass_index: int = 0):
+        if pass_index == 0:
+            return super().forward_cached(x, cu_seqlens, cache)
+        if cache is not None and x.shape[0] != 1:
+            raise ValueError("Cached memory decoding consumes one new token")
+        if len(cu_seqlens) != 2:
+            raise ValueError("Cached decoding requires one document")
+        prepared = self._prepare_cached(x, cache)
+        memory, histories = (None, (None, None, None)) if cache is None else cache
+        vectors, new_histories = self._project_cached(x, prepared, histories)
+        output, state = self._memory(vectors, x, prepared, memory, True, pass_index)
+        return self._output(x, output), (state, new_histories)
+
+    def _memory(
+        self,
+        vectors,
+        x,
+        prepared,
+        cache=None,
+        output_final_state=False,
+        pass_index: int = 0,
+    ):
         q, k, v = (tensor.view(-1, self.num_heads, self.head_dim) for tensor in vectors)
-        decay = F.softplus(self.decay(x).float() + self.dt_bias).view_as(q)
-        decay = -self.A_log.exp()[None, :, None] * decay
+        a_log, dt_bias = (
+            (self.A_log, self.dt_bias)
+            if pass_index == 0
+            else (self.pass_A_log[pass_index - 1], self.pass_dt_bias[pass_index - 1])
+        )
+        decay = F.softplus(self.decay(x).float() + dt_bias).view_as(q)
+        decay = -a_log.exp()[None, :, None] * decay
         beta = self.beta(x).float().sigmoid()
         if self.internals is not None:
             name = f"kda/{self.internals_name}/pass{self.internals.pass_index}"
