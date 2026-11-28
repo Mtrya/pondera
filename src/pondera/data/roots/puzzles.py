@@ -1,26 +1,53 @@
 """Read Lichess puzzle Parquet and use the position after its setup move."""
 
+import hashlib
 import time
 from decimal import Decimal
 from pathlib import Path
 
 import pyarrow.parquet as pq
-from huggingface_hub import HfApi, hf_hub_download
+from huggingface_hub import HfApi, RepoFile, hf_hub_download
 
 from pondera.chess import _rules as rules
+from pondera.data.dataset import load_manifest, write_manifest
 from pondera.data.roots.pool import CorpusError, _position_key
 
 
-def parquet_files(source, cache, *, local=None):
+def _sha256(path):
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def parquet_files(source, cache, *, local=None, offline=False):
     if local is not None:
         local = Path(local)
         if local.is_file():
             return [local]
         files = sorted(local.rglob("*.parquet"))
     else:
-        names = HfApi().list_repo_files(
-            source.repo_id, repo_type="dataset", revision=source.revision
-        )
+        cache = Path(cache)
+        inventory_path = cache / f"{source.revision}.parquet.json"
+        identity = {"repo_id": source.repo_id, "revision": source.revision}
+        if offline:
+            inventory = load_manifest(inventory_path)
+            if any(inventory.get(key) != value for key, value in identity.items()):
+                raise FileNotFoundError(
+                    f"Stage the pinned puzzle files before running offline: {inventory_path}"
+                )
+            expected = inventory["files"]
+        else:
+            expected = {
+                entry.path: entry.lfs.sha256 if entry.lfs is not None else None
+                for entry in HfApi().list_repo_tree(
+                    source.repo_id,
+                    path_in_repo="data",
+                    recursive=True,
+                    repo_type="dataset",
+                    revision=source.revision,
+                )
+                if isinstance(entry, RepoFile) and entry.path.endswith(".parquet")
+            }
+        names = sorted(expected)
         files = [
             Path(
                 hf_hub_download(
@@ -29,11 +56,19 @@ def parquet_files(source, cache, *, local=None):
                     repo_type="dataset",
                     revision=source.revision,
                     cache_dir=cache,
+                    local_files_only=offline,
                 )
             )
-            for name in sorted(names)
-            if name.startswith("data/") and name.endswith(".parquet")
+            for name in names
         ]
+        fingerprints = {
+            name: _sha256(path) for name, path in zip(names, files, strict=True)
+        }
+        for name, digest in fingerprints.items():
+            if expected[name] is not None and digest != expected[name]:
+                raise CorpusError(f"Puzzle file has a different digest: {name}")
+        if not offline and files:
+            write_manifest(inventory_path, {**identity, "files": fingerprints})
     if not files:
         raise FileNotFoundError(f"No puzzle Parquet files for {source.name}")
     return files

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -54,11 +55,15 @@ class PuzzleTests(unittest.TestCase):
         path = self.root / "data.toml"
         text = trace_config_text(width=1, depth=3, presentations={"full": 1.0})
         begin, end = text.index("[sources.elite]"), text.index("[sources.puzzles]")
+        text = re.sub(
+            r"(?m)^prefix_fraction = .*",
+            f"prefix_fraction = {fraction}",
+            text[:begin] + text[end:],
+        )
         path.write_text(
-            (text[:begin] + text[end:])
-            .replace("validation_count = 2000", "validation_count = 0")
-            .replace("prefix_fraction = 1.0", f"prefix_fraction = {fraction}")
-            .replace("workers = 8", "workers = 1")
+            text.replace("validation_count = 2000", "validation_count = 0").replace(
+                "workers = 8", "workers = 1"
+            )
         )
         return path
 
@@ -103,6 +108,41 @@ class PuzzleTests(unittest.TestCase):
         self.assertEqual(
             {key for key, _ in evaluated}, {row["root_id"] for row in roots}
         )
+
+    def test_offline_preparation_checks_the_staged_revision_and_bytes(self):
+        config = load_config(self.config())
+        source = config.sources[0]
+        cache = self.root / "cache" / source.name
+        snapshot = (
+            cache
+            / ("datasets--" + source.repo_id.replace("/", "--"))
+            / "snapshots"
+            / source.revision
+        )
+        name = "data/puzzles.parquet"
+        parquet = self.parquet(self.rows[:2], snapshot / name)
+        (cache / f"{source.revision}.parquet.json").write_text(
+            json.dumps(
+                {
+                    "repo_id": source.repo_id,
+                    "revision": source.revision,
+                    "files": {name: hashlib.sha256(parquet.read_bytes()).hexdigest()},
+                }
+            )
+        )
+        destination = self.root / "offline-verified"
+        prepare_pool(config, destination, cache=cache.parent, offline=True)
+        roots = list(RootPool(destination).iter_range())
+        self.assertEqual(len(roots), 2)
+        self.assertEqual(
+            {root["source"]["revision"] for root in roots}, {source.revision}
+        )
+        with parquet.open("ab") as handle:
+            handle.write(b"corruption")
+        rejected = self.root / "offline-rejected"
+        with self.assertRaises(CorpusError):
+            prepare_pool(config, rejected, cache=cache.parent, offline=True)
+        self.assertFalse(rejected.exists())
 
     def test_prefix_dedup_and_validation_are_stable_across_batches_and_workers(self):
         archive = Path(__file__).parent / "fixtures" / "root_corpus" / "ties.pgn"

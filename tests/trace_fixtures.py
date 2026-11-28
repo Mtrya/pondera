@@ -5,7 +5,9 @@ import re
 from pathlib import Path
 
 
-def trace_config_text(width=1, depth=4, joint=None, presentations=None, timeout=None):
+def trace_config_text(
+    width=1, depth=4, joint=None, presentations=None, timeout=None, *, release_workers=1
+):
     text = Path("configs/data.toml").read_text(encoding="utf-8")
     if joint is None:
         joint = [{"width": width, "depth": depth, "probability": 1.0}]
@@ -21,6 +23,8 @@ def trace_config_text(width=1, depth=4, joint=None, presentations=None, timeout=
         + "]\n\n"
     )
     text = re.sub(r"(?ms)^\[search\]\n.*?(?=^\[)", lambda _: search, text)
+    release = f"[release]\nshard_size = 1024\nworkers = {release_workers}\nstart_shard = 0\n\n"
+    text = re.sub(r"(?ms)^\[release\]\n.*?(?=^\[)", lambda _: release, text)
     if presentations is not None:
         table = (
             "{ "
@@ -81,7 +85,6 @@ def read_release_rows(directory):
         _, rows, arrays = verify_shard_files(directory, shard)
         for index, row in enumerate(rows):
             length = int(arrays["trace_atom_count"][index])
-            count = int(arrays["state_count"][index])
             tokens = arrays["trace_atom_ids"][index][:length]
             output[(row["root_id"], row["presentation"])] = {
                 "row": row,
@@ -89,9 +92,5 @@ def read_release_rows(directory):
                 "trace_roles": tuple(
                     int(value) for value in derive_trace_roles(tokens)
                 ),
-                "state": {
-                    name: tuple(int(value) for value in arrays[name][index][:count])
-                    for name in ("state_best", "state_value")
-                },
             }
     return output

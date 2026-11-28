@@ -26,12 +26,16 @@ def verify_archive(path, source):
     return Path(path)
 
 
-def ensure_archive(directory, source):
-    """Download the configured archive once and verify its digest."""
+def ensure_archive(directory, source, *, offline=False):
+    """Use a verified cached archive or download the configured archive."""
     directory = Path(directory) / source.sha256
     path = directory / Path(urllib.parse.urlsplit(source.url).path).name
     if path.exists():
-        return path
+        return verify_archive(path, source)
+    if offline:
+        raise FileNotFoundError(
+            f"Stage the Elite archive before running offline: {path}"
+        )
     directory.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.part")
     request = urllib.request.Request(

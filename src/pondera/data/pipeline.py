@@ -14,6 +14,7 @@ import json
 import os
 import pickle
 import random
+import re
 import shutil
 import signal
 import time
@@ -30,24 +31,19 @@ from multiprocessing.util import Finalize
 from pathlib import Path
 from uuid import uuid4
 
-import numpy as np
-
 from pondera.chess import _rules as rules
-from pondera.chess.codec import cap_mate_distance, value_bin
-from pondera.chess.symmetry import reflect_uci
+from pondera.chess.codec import value_bin
 from pondera.chess.vocabulary import (
     CHESS_TOKENIZER_VERSION,
-    IDX_TO_UCI_MOVE,
     MATE_LOSS,
     MATE_WIN,
-    MOVE,
     PAD,
     VALUE,
 )
 from pondera.data.config import PRESENTATION_NAMES, parse_recipe
 from pondera.data.dataset import (
-    DATA_ARRAYS,
     DATA_FORMAT_VERSION,
+    READABLE_DATA_FORMATS,
     load_manifest,
     load_trace_arrays,
     read_release,
@@ -60,16 +56,13 @@ from pondera.data.progress import ReleaseProgress
 from pondera.data.roots.pool import RootPool, pool_path, read_roots
 from pondera.data.trace import (
     CLAIM_DRAW_UCI,
-    DRAW_CLAIM_BOUND,
-    ROLE_COUNT,
     SIDECAR_SCHEMA,
     SIDECAR_SCHEMA_WIDE,
     TRACE_GRAMMAR_VERSION,
+    _synthesize_validated_root,
     decode_sidecar,
-    mate_distance_moves,
     parse_sidecar,
     replay,
-    synthesize_root,
     validate_root,
 )
 from pondera.uci_process import UciProcess
@@ -237,98 +230,28 @@ class _Engine(UciProcess):
 ROOT_ROW_FIELDS = ("split", "fen", "repetition", "turn", "source")
 
 
-def _write_jsonl(path, rows):
-    temporary = path.with_name(f".{path.name}.tmp")
-    with temporary.open("w", encoding="utf-8") as handle:
-        for row in rows:
-            handle.write(json.dumps(row, separators=(",", ":")) + "\n")
-    temporary.replace(path)
-
-
-def _read_jsonl(path):
-    return [
-        json.loads(line)
-        for line in Path(path).read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-
-
-def _root_row(root, synthesized, presentation):
-    row = synthesized.rows[presentation]
-    payload = {
-        "root_id": root["root_id"],
-        "presentation": presentation,
-        "teacher_width": synthesized.stats["teacher_width"],
-        "teacher_depth": synthesized.stats["depth"],
-        "trace_text": row.trace_text,
-        "final_value": (
-            synthesized.round_audits[-1].wdl[0] - synthesized.round_audits[-1].wdl[2]
-        )
-        / 1000
-        if synthesized.round_audits[-1].wdl is not None
-        else None,
-        "trace_atom_count": len(row.tokens),
-        "final_move": row.final_move,
-        "mate_distance": row.mate_distance,
-    }
-    for name in ROOT_ROW_FIELDS:
-        if name in root:
-            payload[name] = root[name]
-    return payload
-
-
-def _champion_row(root, synthesized):
-    rounds = []
-    for audit in synthesized.round_audits:
-        entry = {
-            "round": audit.round,
-            "depth": audit.depth,
-            "move": audit.move,
-            "raw": audit.raw,
-            "wdl": None if audit.wdl is None else list(audit.wdl),
-            "mate": audit.mate,
-            "value_token": audit.value_token,
-            "pv": list(audit.pv),
-            "refutations": audit.refutations,
-            "candidates": [
-                {
-                    "move": candidate.move,
-                    "raw": candidate.raw,
-                    "wdl": None if candidate.wdl is None else list(candidate.wdl),
-                    "mate": candidate.mate,
-                    "value_token": candidate.value_token,
-                    "order": candidate.order,
-                    "draw": candidate.draw,
-                }
-                for candidate in audit.candidates
-            ],
-        }
-        rounds.append(entry)
-    return {
-        "root_id": root["root_id"],
-        "rounds": rounds,
-        "stats": synthesized.stats,
-    }
-
-
 def _write_shard(directory, records, presentations, dropped):
-    rows, champion_rows = [], []
+    rows = []
     for synthesized in records:
         root = synthesized.root
         for presentation in presentations[root["root_id"]]:
             row = synthesized.rows[presentation]
-            payload = _root_row(root, synthesized, presentation)
-            payload["trace_atom_ids"] = row.tokens
-            for name, field in (("state_best", "best"), ("state_value", "value")):
-                payload[name] = [
-                    getattr(boundary, field) for boundary in row.boundaries
-                ]
-            rows.append(payload)
-        champion_rows.append(_champion_row(root, synthesized))
-    # An all-dropped shard legitimately has no rows; release-level checks
-    # (rows == selected minus dropped) catch a wrongly empty one.
+            rows.append(
+                {
+                    **{name: root[name] for name in ROOT_ROW_FIELDS if name in root},
+                    "root_id": root["root_id"],
+                    "presentation": presentation,
+                    "teacher_width": synthesized.teacher_width,
+                    "teacher_depth": synthesized.depth,
+                    "trace_text": row.trace_text,
+                    "final_value": synthesized.final_value,
+                    "trace_atom_count": len(row.tokens),
+                    "final_move": row.final_move,
+                    "mate_distance": row.mate_distance,
+                    "trace_atom_ids": row.tokens,
+                }
+            )
     write_trace_rows(directory, rows)
-    _write_jsonl(directory / "champions.jsonl", champion_rows)
     payload = {"rows": len(rows), "dropped": dropped}
     write_manifest(directory / "manifest.json", payload)
     return payload
@@ -563,7 +486,6 @@ def _release_metadata(identity):
     return {
         "format_version": DATA_FORMAT_VERSION,
         "grammar_version": TRACE_GRAMMAR_VERSION,
-        "role_count": ROLE_COUNT,
         "tokenizer_version": CHESS_TOKENIZER_VERSION,
         **identity,
     }
@@ -713,222 +635,9 @@ def verify_shard_files(release_dir, shard):
     """Diagnose a published shard's metadata and ragged array contract."""
     manifest, roots = _read_shard_metadata(release_dir, shard)
     directory = Path(release_dir) / shard["path"]
-    arrays = load_trace_arrays(directory, DATA_ARRAYS)
+    arrays = load_trace_arrays(directory)
     validate_trace_arrays(arrays, rows=len(roots))
     return manifest, roots, arrays
-
-
-def _read_champions(directory):
-    return _read_jsonl(Path(directory) / "champions.jsonl")
-
-
-def _move_token(uci, mirrored):
-    return MOVE + IDX_TO_UCI_MOVE_REVERSE[reflect_uci(uci) if mirrored else uci]
-
-
-IDX_TO_UCI_MOVE_REVERSE = {move: index for index, move in IDX_TO_UCI_MOVE.items()}
-
-
-def _check_champion_round(root_id, entry, board, value_mate, max_ply):
-    if set(entry) != {
-        "round",
-        "depth",
-        "move",
-        "raw",
-        "wdl",
-        "mate",
-        "value_token",
-        "pv",
-        "refutations",
-        "candidates",
-    }:
-        raise ValueError(f"Champion record is incomplete: {root_id}")
-    round_number = entry["round"]
-    if not _is_int(round_number, 1) or not _is_int(entry["depth"], 1):
-        raise ValueError(f"Champion round is invalid: {root_id}")
-    move = entry["move"]
-    if not isinstance(move, str) or not board.is_legal(rules.Move.from_uci(move)):
-        raise ValueError(f"Champion move is illegal: {root_id}")
-    pv = entry["pv"]
-    if not isinstance(pv, list) or not pv or pv[0] != move:
-        raise ValueError(f"Champion principal variation is invalid: {root_id}")
-    tracker = rules.Board(board.fen(en_passant="fen"))
-    for index, step in enumerate(pv):
-        if not isinstance(step, str):
-            raise ValueError(f"Champion principal variation has a bad move: {root_id}")
-        try:
-            tracker.push_uci(step)
-        except ValueError as error:
-            raise ValueError(
-                f"Champion principal variation is illegal: {root_id}"
-            ) from error
-        if index + 1 < len(pv) and tracker.is_game_over():
-            # The search rule, not the material rule, defines the
-            # trace's terminals; the writer re-checks the exact rule on replay.
-            continue
-    value_token = entry["value_token"]
-    if not isinstance(value_token, int) or not VALUE <= value_token < PAD:
-        raise ValueError(f"Champion value token is invalid: {root_id}")
-    wdl = entry["wdl"]
-    mate = entry["mate"]
-    if wdl is None:
-        if mate is None or not isinstance(mate, int) or mate == 0:
-            raise ValueError(f"Champion mate claim is incomplete: {root_id}")
-        expected = mate_token_for(mate)
-        if value_token != expected:
-            raise ValueError(f"Champion mate token disagrees: {root_id}")
-        expected_mate = cap_mate_distance(
-            mate_distance_moves(entry["raw"], value_mate, max_ply)
-        )
-        if expected_mate != mate:
-            raise ValueError(f"Champion mate distance disagrees: {root_id}")
-    else:
-        if (
-            not isinstance(wdl, list)
-            or len(wdl) != 3
-            or any(not _is_int(value, 0) for value in wdl)
-            or sum(wdl) != 1000
-            or mate is not None
-        ):
-            raise ValueError(f"Champion WDL is invalid: {root_id}")
-        expected = VALUE + value_bin((wdl[0] - wdl[2]) / 1000)
-        if value_token != expected:
-            raise ValueError(f"Champion value token disagrees: {root_id}")
-    candidates = entry["candidates"]
-    if not isinstance(candidates, list) or not candidates:
-        raise ValueError(f"Champion round has no exact candidates: {root_id}")
-    seen_moves = set()
-    champion_raw = None
-    best_raw = None
-    for candidate in candidates:
-        if set(candidate) != {
-            "move",
-            "raw",
-            "wdl",
-            "mate",
-            "value_token",
-            "order",
-            "draw",
-        }:
-            raise ValueError(f"Champion candidate is incomplete: {root_id}")
-        if (
-            not isinstance(candidate["move"], str)
-            or not board.is_legal(rules.Move.from_uci(candidate["move"]))
-            or not _is_int(candidate["order"], 1)
-            or candidate["move"] in seen_moves
-        ):
-            raise ValueError(f"Champion candidate is invalid: {root_id}")
-        seen_moves.add(candidate["move"])
-        if not isinstance(candidate["draw"], bool):
-            raise ValueError(f"Champion candidate draw flag is invalid: {root_id}")
-        if candidate["draw"]:
-            if candidate["wdl"] is not None or candidate["mate"] is not None:
-                raise ValueError(
-                    f"Champion draw candidate carries an engine value: {root_id}"
-                )
-            expected = VALUE + value_bin(0.0)
-        elif candidate["wdl"] is None:
-            if candidate["mate"] is None:
-                raise ValueError(f"Champion candidate has no value: {root_id}")
-            expected = mate_token_for(candidate["mate"])
-        else:
-            if (
-                not isinstance(candidate["wdl"], list)
-                or len(candidate["wdl"]) != 3
-                or any(not _is_int(value, 0) for value in candidate["wdl"])
-                or sum(candidate["wdl"]) != 1000
-                or candidate["mate"] is not None
-            ):
-                raise ValueError(f"Champion candidate WDL is invalid: {root_id}")
-            expected = VALUE + value_bin(
-                (candidate["wdl"][0] - candidate["wdl"][2]) / 1000
-            )
-        if candidate["value_token"] != expected:
-            raise ValueError(f"Champion candidate token disagrees: {root_id}")
-        if candidate["move"] == move:
-            champion_raw = candidate["raw"]
-        if best_raw is None or candidate["raw"] > best_raw:
-            best_raw = candidate["raw"]
-    # Equal root values are possible; the engine's rank names one of the tied
-    # maximums, and its tie-break is not carried by the trace.
-    if champion_raw is None:
-        raise ValueError(f"Champion move is not a written candidate: {root_id}")
-    if champion_raw != entry["raw"]:
-        raise ValueError(f"Champion raw disagrees with its candidate: {root_id}")
-    if best_raw != champion_raw:
-        raise ValueError(
-            f"Champion is not a raw maximum among the candidates: {root_id}"
-        )
-
-
-def mate_token_for(mate):
-    if mate >= 0:
-        return MATE_WIN + mate
-    return MATE_LOSS + (-mate)
-
-
-def _expected_states(program, tokens, champions, mirrored):
-    """Derive the champion visible at each thought boundary from the trace."""
-    entries = {entry["round"]: entry for entry in champions["rounds"]}
-    states = []
-    round_number = 0
-    round_candidates = {}
-    round_trace = {}
-    round_count = 0
-    previous = None
-    current = None
-    for step in program.steps:
-        if step.operation in FINAL_SUFFIX_OPS:
-            break
-        if step.operation == "depth":
-            round_number += 1
-            round_candidates = {}
-            round_trace = {}
-            round_count = 0
-            current = previous
-        elif step.operation == "evaluate" and len(step.path) == 1:
-            move = step.path[-1]
-            entry = entries.get(round_number)
-            if entry is not None:
-                candidate = next(
-                    (
-                        candidate
-                        for candidate in entry["candidates"]
-                        if candidate["move"] == move
-                    ),
-                    None,
-                )
-                if candidate is not None:
-                    trace = round_trace.get(move)
-                    if trace is None:
-                        round_count += 1
-                        trace = round_count
-                        round_trace[move] = trace
-                    round_candidates[move] = (trace, candidate)
-                    best = max(
-                        round_candidates.values(),
-                        key=lambda item: (item[1]["raw"], -item[0]),
-                    )[1]
-                    current = (
-                        _move_token(best["move"], mirrored),
-                        best["value_token"],
-                        best["raw"],
-                    )
-        elif step.operation == "evaluate" and not step.path:
-            entry = entries.get(round_number)
-            if entry is not None:
-                best = (
-                    _move_token(entry["move"], mirrored)
-                    if current is None or entry["raw"] > current[2]
-                    else current[0]
-                )
-                current = (best, entry["value_token"], entry["raw"])
-            previous = current
-        if current is None:
-            states.append((-1, -1, round_number))
-        else:
-            states.append((current[0], current[1], round_number))
-    return states
 
 
 def _validate_shard_rows(
@@ -937,16 +646,10 @@ def _validate_shard_rows(
     presentations,
     recipe,
     seed,
-    value_mate,
-    max_ply,
     expected_roots=None,
 ):
     directory = Path(release_dir) / shard["path"]
     manifest, rows, arrays = verify_shard_files(release_dir, shard)
-    champions_rows = _read_champions(directory)
-    champions = {row["root_id"]: row for row in champions_rows}
-    if len(champions) != len(champions_rows):
-        raise ValueError(f"Champion records contain duplicate roots: {directory}")
     identities = []
     counts = Counter()
     state_total = 0
@@ -954,14 +657,15 @@ def _validate_shard_rows(
     max_trace = 0
     max_teacher_width = 0
     presentations_seen = Counter()
-    expected_presentations = {}
-    suffixes = {}
-    roots_seen = set()
-    checked_champions = set()
     for index, row in enumerate(rows):
         root_id = row.get("root_id")
         presentation = row.get("presentation")
-        if not isinstance(root_id, str) or presentation not in presentations:
+        if (
+            not isinstance(root_id, str)
+            or presentation not in presentations
+            or row["split"] not in {"train", "val"}
+            or row["turn"] not in {"white", "black"}
+        ):
             raise ValueError(f"Release row identity is invalid: {directory}")
         teacher_width = row.get("teacher_width")
         depth = row.get("teacher_depth")
@@ -975,14 +679,8 @@ def _validate_shard_rows(
             raise ValueError(f"Release teacher width differs: {root_id}")
         if depth != expected_depth:
             raise ValueError(f"Release depth differs: {root_id}")
-        if root_id not in expected_presentations:
-            expected_presentations[root_id] = sample_presentation(recipe, seed, root_id)
-        expected_presentation = expected_presentations[root_id]
-        if presentation != expected_presentation:
+        if presentation != sample_presentation(recipe, seed, root_id):
             raise ValueError(f"Release presentation differs from the recipe: {root_id}")
-        champion = champions.get(root_id)
-        if champion is None:
-            raise ValueError(f"Release row has no champion record: {root_id}")
         if expected_roots is not None:
             expected = expected_roots.get(root_id)
             if expected is None:
@@ -1004,21 +702,6 @@ def _validate_shard_rows(
         repetition = row["repetition"]
         if not _is_int(repetition, 1) or repetition > 4:
             raise ValueError(f"Root repetition is out of range: {root_id}")
-        deepest_wdl = champion["rounds"][-1]["wdl"]
-        expected_value = (
-            None
-            if deepest_wdl is None
-            else float(np.float32((deepest_wdl[0] - deepest_wdl[2]) / 1000))
-        )
-        if row["final_value"] != expected_value:
-            raise ValueError(f"Final value differs from its teacher: {root_id}")
-        if root_id not in checked_champions:
-            if len(champion.get("rounds", [])) != depth:
-                raise ValueError(f"Champion record has the wrong depth: {root_id}")
-            for entry in champion["rounds"]:
-                _check_champion_round(root_id, entry, board, value_mate, max_ply)
-            checked_champions.add(root_id)
-
         length = int(arrays["trace_atom_count"][index])
         tokens = arrays["trace_atom_ids"][index]
         program = replay(
@@ -1029,69 +712,24 @@ def _validate_shard_rows(
         )
         max_trace = max(max_trace, length)
 
-        board_spans = [
-            (step.start, step.end)
-            for step in program.steps
-            if step.operation == "board"
-        ]
-        board_responses += len(board_spans)
-        no_tool_tokens = list(tokens)
-        for start, end in reversed(board_spans):
-            del no_tool_tokens[start:end]
-        no_tool = replay(
-            no_tool_tokens,
-            row["fen"],
-            repetition,
-            teacher_width=effective_width,
+        final_index = next(
+            step.start for step in program.steps if step.operation == "final"
         )
-        expected_boundaries = []
-        operation = 0
-        previous_no_tool_end = 0
-        for step in program.steps:
-            if step.operation == "board":
-                expected_boundaries.append((step.end, previous_no_tool_end))
-                continue
-            no_tool_step = no_tool.steps[operation]
-            if (
-                step.position != no_tool_step.position
-                or step.uci != no_tool_step.uci
-                or step.evaluation != no_tool_step.evaluation
-                or step.mate != no_tool_step.mate
-            ):
-                raise ValueError(f"Tool and no-tool traces differ: {root_id}")
-            previous_no_tool_end = no_tool_step.end
-            if step.operation not in FINAL_SUFFIX_OPS:
-                expected_boundaries.append((step.end, no_tool_step.end))
-            operation += 1
-        if operation != len(no_tool.steps):
-            raise ValueError(f"Tool and no-tool operations differ: {root_id}")
-        expected_boundaries.sort()
-
-        count = int(arrays["state_count"][index])
-        if count != len(expected_boundaries):
-            raise ValueError(f"Truncation-state count is invalid: {root_id}")
-        expected_states = _expected_states(
-            program, tokens, champion, board.turn == rules.BLACK
-        )
-        if len(expected_states) != count:
-            raise ValueError(f"Truncation-state count is invalid: {root_id}")
-        for position, expected_state in enumerate(expected_states):
-            actual = (
-                int(arrays["state_best"][index][position]),
-                int(arrays["state_value"][index][position]),
-            )
-            if actual != expected_state[:2]:
-                raise ValueError(f"Truncation state is invalid: {root_id}")
-
-        final_step = next(step for step in program.steps if step.operation == "final")
-        final_index = final_step.start
-        suffix = tuple(int(token) for token in tokens[final_index:])
-        if root_id in suffixes and suffixes[root_id] != suffix:
-            raise ValueError(f"Presentations disagree on the FINAL suffix: {root_id}")
-        suffixes[root_id] = suffix
-        final_move = program.final_move
-        if row.get("final_move") != final_move:
+        if row["final_move"] != program.final_move:
             raise ValueError(f"FINAL move differs from the trace: {root_id}")
+        if (
+            program.final_move == CLAIM_DRAW_UCI
+            and repetition < 3
+            and board.halfmove_clock < 100
+        ):
+            raise ValueError(f"Draw claim is not justified: {root_id}")
+        if presentation == "zero" and final_index:
+            raise ValueError(f"Zero presentation contains thought: {root_id}")
+        narrated_rounds = sum(step.operation == "depth" for step in program.steps)
+        if narrated_rounds > depth or (
+            presentation == "full" and narrated_rounds != depth
+        ):
+            raise ValueError(f"Trace rounds differ from the requested depth: {root_id}")
         mate_distance = None
         mate_index = final_index + 3
         if mate_index < len(tokens) and MATE_WIN <= int(tokens[mate_index]) < PAD:
@@ -1101,47 +739,30 @@ def _validate_shard_rows(
             )
         if row.get("mate_distance") != mate_distance:
             raise ValueError(f"FINAL mate distance differs from the trace: {root_id}")
-        deepest = champion["rounds"][-1]
-        if deepest["round"] != champion["rounds"].__len__():
-            raise ValueError(f"Champion rounds are not contiguous: {root_id}")
-        if final_move == CLAIM_DRAW_UCI:
-            claimable = repetition >= 3 or board.halfmove_clock >= 100
-            if not claimable or deepest["raw"] > DRAW_CLAIM_BOUND:
-                raise ValueError(f"Draw claim is not justified: {root_id}")
-        elif final_move != deepest["move"]:
-            raise ValueError(f"FINAL move differs from the deepest champion: {root_id}")
-        if deepest["mate"] != mate_distance:
-            raise ValueError(
-                f"FINAL mate distance differs from the champion: {root_id}"
-            )
-        pv_start = final_index + (4 if mate_distance is not None else 3)
-        pv_tokens = [int(token) for token in tokens[pv_start:-1]]
-        mirrored = board.turn == rules.BLACK
-        actual_pv = [
-            reflect_uci(IDX_TO_UCI_MOVE[token - MOVE])
-            if mirrored
-            else IDX_TO_UCI_MOVE[token - MOVE]
-            for token in pv_tokens
-        ]
-        expected_pv = [] if final_move == CLAIM_DRAW_UCI else deepest["pv"][1:]
-        if actual_pv != expected_pv:
-            raise ValueError(f"FINAL variation differs from the champion: {root_id}")
-
+        expected_value = row["final_value"]
+        if mate_distance is None:
+            # The column stores thousandth-resolution WDL values as float32.
+            if (
+                expected_value is None
+                or not -1 <= expected_value <= 1
+                or (
+                    VALUE + value_bin(round(expected_value, 3))
+                    != tokens[final_index + 2]
+                )
+            ):
+                raise ValueError(f"Final value differs from the trace: {root_id}")
+        elif expected_value is not None:
+            raise ValueError(f"Mate trace has a scalar final value: {root_id}")
         identities.append((root_id, presentation))
         counts[row["split"]] += 1
         counts[presentation] += 1
-        state_total += count
+        state_total += sum(
+            step.operation not in FINAL_SUFFIX_OPS for step in program.steps
+        )
+        board_responses += sum(step.operation == "board" for step in program.steps)
         presentations_seen[root_id] += 1
-        roots_seen.add(root_id)
-    if roots_seen != set(champions):
-        raise ValueError(f"Shard rows do not cover its champion records: {directory}")
-    for root_id, count in presentations_seen.items():
-        if count != 1:
-            raise ValueError(f"A shard root has the wrong row count: {directory}")
-    for champion in champions.values():
-        rounds = champion["rounds"]
-        if [entry["round"] for entry in rounds] != list(range(1, len(rounds) + 1)):
-            raise ValueError(f"Champion rounds are not contiguous: {directory}")
+    if any(count != 1 for count in presentations_seen.values()):
+        raise ValueError(f"A shard root has the wrong row count: {directory}")
     return {
         "identities": identities,
         "counts": counts,
@@ -1187,11 +808,11 @@ def validate_release(directory, roots=None, workers=8):
         ):
             raise ValueError("Release dropped entries are invalid")
         dropped_ids.add(entry["root_id"])
+    if release.get("format_version") not in READABLE_DATA_FORMATS:
+        raise ValueError("Release format version is unsupported")
     expected_metadata = {
-        "format_version": DATA_FORMAT_VERSION,
         "grammar_version": TRACE_GRAMMAR_VERSION,
         "tokenizer_version": CHESS_TOKENIZER_VERSION,
-        "role_count": ROLE_COUNT,
     }
     for key, value in expected_metadata.items():
         if release.get(key) != value:
@@ -1220,8 +841,6 @@ def validate_release(directory, roots=None, workers=8):
         presentations,
         recipe,
         seed,
-        teacher["value_mate"],
-        teacher["max_ply"],
         expected,
     )
     with ExitStack() as stack:
@@ -1351,7 +970,7 @@ def _process_root(
         raise CollectionError(
             f"bestmove differs from the sidecar for {root['root_id']}"
         )
-    return synthesize_root(sidecar, root, config)
+    return _synthesize_validated_root(sidecar, root, config)
 
 
 def _provider_lines(provider, root):
@@ -1744,6 +1363,10 @@ def produce_shards(
             raise ValueError(
                 f"Shard range [{start_shard}, {stop}) is outside [0, {progress.shards})"
             )
+        for stage in output_dir.glob(".shard-*.tmp"):
+            match = re.fullmatch(r"\.shard-(\d{6,})\.[0-9a-f]{32}\.tmp", stage.name)
+            if match and start_shard <= int(match[1]) < stop and stage.is_dir():
+                shutil.rmtree(stage)
 
         cache = _RootCache(output_dir)
 

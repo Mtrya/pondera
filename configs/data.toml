@@ -1,5 +1,5 @@
 seed = 640
-max_document_tokens = 131072
+max_document_tokens = 65536
 
 [roots]
 validation_count = 2000
@@ -16,7 +16,7 @@ sha256 = "1ffa577aa0a1352fa04c9a890a6706049a3a79edc52810b136758d1e2a1a2eab"
 kind = "lichess_puzzles"
 repo_id = "Lichess/chess-puzzles"
 revision = "461725966ea46898ec6481372a6326de3281bfbd"
-prefix_fraction = 1.0
+prefix_fraction = 0.80
 batch_size = 1024
 
 [search]
@@ -24,10 +24,9 @@ hash_mb = 256
 # Roots whose search exceeds this deadline are dropped from the release
 # (recorded under "dropped" in release.json) and never retried.
 timeout_seconds = 1800
-# Syzygy tablebases: a worker-local directory of WDL/DTZ files. Empty path
-# disables probing (recorded as 0 in the release identity); the probe limit
-# caps the probed piece count.
-syzygy_path = ""
+# Provide the 3–5-piece WDL/DTZ tables under syzygy/ in the curation working directory.
+syzygy_path = "syzygy"
+# Stockfish can probe up to this many pieces when those tables are available.
 syzygy_probe_limit = 7
 joint = [
     { width = "full", depth = 8, probability = 0.30 },
@@ -46,7 +45,7 @@ random_max_fraction = 0.95
 
 [release]
 shard_size = 1024
-workers = 8
+workers = 55
 start_shard = 0
 # end_shard is exclusive; omit it to process the remaining shards.
 # end_shard = 1
@@ -61,7 +60,7 @@ per_length_limit = 20000
 selection_stride = 1
 max_rounds = 100000
 top = 20
-# Fitting/encoding worker processes; results are identical at any count.
+# Both fitting and encoding were measured with eight workers.
 workers = 8
 # Fit on the first 500,000 published training documents in release order.
 max_roots = 500000

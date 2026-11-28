@@ -41,8 +41,8 @@ min_lr_ratio = 0.1
 adamw_weight_decay = 0.0
 # Maximum input tokens in one whole-document pack, processed by one rank.
 max_pack_tokens = 65536
-# Global pack count per optimizer update. At this pack size, 8 is about 1M tokens.
-packs_per_update = 8
+# Global pack count per optimizer update.
+packs_per_update = 16
 presentations = 1.0
 # Omit documents to use every eligible training document.
 # documents = 50000

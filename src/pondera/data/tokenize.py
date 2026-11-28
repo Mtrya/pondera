@@ -1,13 +1,15 @@
 """Fit a trace dictionary and encode stored base atoms directly to memory maps."""
 
 import fcntl
+import io
 import json
 import multiprocessing
+import os
 import shutil
 import time
-from collections import Counter
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
-from contextlib import contextmanager
+from collections import Counter, deque
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from itertools import islice
 from pathlib import Path
@@ -34,6 +36,8 @@ from pondera.data.trace_encoding import (
     validate_trace_dictionary,
 )
 
+CHECKPOINT_SHARDS = 64
+
 
 def merge_and_encode(source, output, config, *, max_document_tokens=131_072):
     """Fit the configured total vocabulary size, then encode the complete dataset.
@@ -54,7 +58,7 @@ def merge_and_encode(source, output, config, *, max_document_tokens=131_072):
 
     def write_profile(dataset, summary):
         profile = dataset / "profile"
-        profile.mkdir()
+        profile.mkdir(exist_ok=True)
         document["settings"] = settings
         document["timing"]["encoding_seconds"] = summary["seconds"]
         document["timing"]["workflow_seconds"] = time.monotonic() - started
@@ -119,36 +123,35 @@ def _fitted_dictionary(checkpoint, source, vocab_size, settings, options):
         return record["document"], dictionary
     from pondera.data.merge_profile import build_profile
 
-    document, dictionaries = build_profile([source], [vocab_size], **options)
+    document, dictionaries = build_profile(
+        [source], [vocab_size], measure=False, **options
+    )
     dictionary = dictionaries[vocab_size]
     record = {
         "settings": fitting,
         "document": document,
         "entries": [list(entry) for entry in dictionary.entries],
     }
-    write_manifest(checkpoint, record)
+    write_manifest(checkpoint, record, durable=True)
+    _sync_directory(checkpoint.parent)
     return document, dictionary
 
 
-def _encode_shard(encoder, path, expected_rows, directory, batch_size):
-    """Write one shard's token stream with bounded Arrow and token buffers."""
+def _encode_shard(encoder, path, expected_rows, batch_size):
     columns = ["fen", "repetition", "presentation", "split"]
-    file = open_trace_shard(path, expected_rows, columns)
-    directory = Path(directory)
-    directory.mkdir()
+    stream = io.BytesIO()
     offsets, splits, presentations = [0], [], []
     base_atoms = trace_tokens = 0
-    with (directory / "tokens.u16").open("wb") as handle:
+    with open_trace_shard(path, expected_rows, columns) as file:
         for rows, atom_ids in iter_atom_batches(file, columns, batch_size):
-            for index, row in enumerate(rows):
+            for row, atoms in zip(rows, atom_ids, strict=True):
                 label = row["split"]
                 if label not in SPLIT_CODES:
                     raise ValueError(f"Unknown dataset split in {path}: {label}")
-                atoms = atom_ids[index]
                 trace = encoder.encode(atoms)
                 board = encode_board(row["fen"], row["repetition"])
-                board.astype(np.uint16).tofile(handle)
-                trace.astype(np.uint16).tofile(handle)
+                stream.write(board.astype(np.uint16).tobytes())
+                stream.write(trace.astype(np.uint16).tobytes())
                 offsets.append(offsets[-1] + len(board) + len(trace))
                 splits.append(SPLIT_CODES[label])
                 presentations.append(PRESENTATION_CODES[row["presentation"]])
@@ -156,15 +159,14 @@ def _encode_shard(encoder, path, expected_rows, directory, batch_size):
                 trace_tokens += len(trace)
     if len(splits) != expected_rows:
         raise ValueError(f"Shard row count differs from its release: {path}")
-    np.asarray(offsets, dtype=np.int64).tofile(directory / "offsets.i64")
-    np.asarray(splits, dtype=np.uint8).tofile(directory / "split.u8")
-    np.asarray(presentations, dtype=np.uint8).tofile(directory / "presentation.u8")
-    return {
-        "rows": len(splits),
-        "tokens": offsets[-1],
-        "base_atoms": base_atoms,
-        "trace_tokens": trace_tokens,
-    }
+    return (
+        stream.getvalue(),
+        np.asarray(offsets[1:], dtype=np.int64),
+        bytes(splits),
+        bytes(presentations),
+        base_atoms,
+        trace_tokens,
+    )
 
 
 _TOKENIZE_ENCODER = None
@@ -175,22 +177,30 @@ def _tokenize_pool_init(entries):
     _TOKENIZE_ENCODER = TraceEncoder(MergeDictionary(entries))
 
 
-def _prepare_shard(encoder, task):
-    path, expected, directory, batch_size = task
-    if directory.is_dir():
-        return True
-    stage = directory.with_name(f".{directory.name}.{uuid4().hex}.tmp")
-    try:
-        result = _encode_shard(encoder, path, expected, stage, batch_size)
-        write_manifest(stage / "manifest.json", result)
-        stage.rename(directory)
-    finally:
-        shutil.rmtree(stage, ignore_errors=True)
-    return False
-
-
 def _tokenize_task(task):
-    return _prepare_shard(_TOKENIZE_ENCODER, task)
+    return _encode_shard(_TOKENIZE_ENCODER, *task)
+
+
+def _encoded_shards(tasks, workers, dictionary):
+    if workers == 1:
+        encoder = TraceEncoder(dictionary)
+        for task in tasks:
+            yield _encode_shard(encoder, *task)
+        return
+    with ProcessPoolExecutor(
+        max_workers=workers,
+        mp_context=multiprocessing.get_context("spawn"),
+        initializer=_tokenize_pool_init,
+        initargs=(dictionary.entries,),
+    ) as pool:
+        pending = deque(
+            pool.submit(_tokenize_task, task) for task in islice(tasks, 2 * workers)
+        )
+        while pending:
+            yield pending.popleft().result()
+            task = next(tasks, None)
+            if task is not None:
+                pending.append(pool.submit(_tokenize_task, task))
 
 
 @contextmanager
@@ -213,7 +223,7 @@ def encode_dataset(
     workers=1,
     max_document_tokens=131_072,
 ):
-    """Encode curated atoms and assemble the completed shards in release order."""
+    """Encode curated atoms into an atomically published packed directory."""
     output = Path(output)
     with _encoding_lock(output):
         return _encode_dataset(
@@ -245,81 +255,124 @@ def _encode_dataset(
             if manifest.get(field) != expected:
                 raise ValueError(f"Unsupported {field} in {source}")
     started = time.monotonic()
-    workspace = output.with_name(f".{output.name}.encoded-shards")
-    workspace.mkdir(exist_ok=True)
+    workspace = output.with_name(f".{output.name}.encoding")
+    dataset = workspace / "packed"
+    marker = workspace / "progress.json"
     identity = {
         "format_version": PACKED_FORMAT_VERSION,
         "source": _source_key(source, manifest),
         "grammar_version": TRACE_GRAMMAR_VERSION,
         "tokenizer_version": CHESS_TOKENIZER_VERSION,
         "merge_boundaries": MERGE_BOUNDARIES,
-        "merge_entries": dictionary.entries,
+        "merge_entries": [list(entry) for entry in dictionary.entries],
     }
-    marker = workspace / "manifest.json"
-    if marker.is_file():
-        if load_manifest(marker) != json.loads(json.dumps(identity)):
+    if marker.exists():
+        saved = load_manifest(marker)
+        if saved["identity"] != identity:
             raise ValueError(
-                f"Encoded shard workspace belongs to a different source or dictionary: {workspace}"
+                f"Encoding workspace belongs to a different source or dictionary: {workspace}"
             )
+        progress = saved["progress"]
     else:
-        write_manifest(marker, identity)
-    dataset = workspace / "assembly"
-    if dataset.exists():
-        shutil.rmtree(dataset)
-    for abandoned in workspace.glob(".shard-*.tmp"):
-        shutil.rmtree(abandoned, ignore_errors=True)
-
-    def tasks():
-        for index, (path, expected, _) in enumerate(parquet_sources(source, manifest)):
-            yield path.resolve(), expected, workspace / f"shard-{index:06d}", batch_size
-
-    reused = _prepare_shards(tasks(), workers, dictionary)
-    shards_seconds = time.monotonic() - started
-    dataset.mkdir()
-    packed_metadata = {
+        dataset.mkdir(parents=True, exist_ok=True)
+        progress = dict(shards=0, documents=0, tokens=0, base_atoms=0, trace_tokens=0)
+    reused = progress["shards"]
+    tasks = (
+        (path.resolve(), expected, batch_size)
+        for path, expected, _ in islice(parquet_sources(source, manifest), reused, None)
+    )
+    _append_shards(dataset, marker, identity, progress, tasks, workers, dictionary)
+    if not progress["documents"]:
+        raise ValueError("No documents to encode")
+    metadata = {
         **identity,
         "source": str(source),
         "source_dataset_id": manifest.get("dataset_id") or uuid4().hex,
         "vocabulary": vocabulary,
         "max_document_tokens": cap,
+        "documents": progress["documents"],
+        "tokens": progress["tokens"],
     }
-    assembly_started = time.monotonic()
-    summary = _assemble(dataset, tasks(), packed_metadata)
-    summary.update(
-        reused_shards=reused,
-        shard_seconds=shards_seconds,
-        assembly_seconds=time.monotonic() - assembly_started,
-        seconds=time.monotonic() - started,
-    )
-    write_manifest(dataset / "stats.json", summary)
+    summary = _packed_summary(dataset, metadata, progress)
+    summary.update(reused_shards=reused, seconds=time.monotonic() - started)
+    write_manifest(dataset / "packing.json", metadata, durable=True)
+    write_manifest(dataset / "stats.json", summary, durable=True)
     if write_profile is not None:
         write_profile(dataset, summary)
+    _sync_directory(dataset)
     dataset.rename(output)
+    _sync_directory(output.parent)
     shutil.rmtree(workspace)
     return {**summary, "output": str(output)}
 
 
-def _prepare_shards(tasks, workers, dictionary):
-    if workers == 1:
-        encoder = TraceEncoder(dictionary)
-        return sum(_prepare_shard(encoder, task) for task in tasks)
-    with ProcessPoolExecutor(
-        max_workers=workers,
-        mp_context=multiprocessing.get_context("spawn"),
-        initializer=_tokenize_pool_init,
-        initargs=(dictionary.entries,),
-    ) as pool:
-        pending = set()
-        reused = 0
-        while True:
-            pending.update(
-                pool.submit(_tokenize_task, task)
-                for task in islice(tasks, 2 * workers - len(pending))
-            )
-            if not pending:
-                return reused
-            done, pending = wait(pending, return_when=FIRST_COMPLETED)
-            reused += sum(future.result() for future in done)
+def _sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _commit_encoding(marker, identity, progress, files):
+    for handle in files:
+        handle.flush()
+        os.fsync(handle.fileno())
+    # The cursor advances only after all four array files are durable.
+    _sync_directory(marker.parent / "packed")
+    write_manifest(marker, {"identity": identity, "progress": progress}, durable=True)
+    _sync_directory(marker.parent)
+
+
+def _append_shards(dataset, marker, identity, progress, tasks, workers, dictionary):
+    rows, position = progress["documents"], progress["tokens"]
+    files_and_sizes = {
+        "tokens.u16": position * 2,
+        "offsets.i64": 8 * (rows + 1),
+        "split.u8": rows,
+        "presentation.u8": rows,
+    }
+    with ExitStack() as stack:
+        files = []
+        for name, size in files_and_sizes.items():
+            path = dataset / name
+            if marker.exists():
+                handle = stack.enter_context(path.open("r+b"))
+                if handle.seek(0, os.SEEK_END) < size:
+                    raise ValueError(
+                        f"Packed array is shorter than its committed prefix: {path}"
+                    )
+                handle.truncate(size)
+                handle.seek(size)
+            else:
+                handle = stack.enter_context(path.open("wb"))
+            files.append(handle)
+        tokens, offsets, splits, presentations = files
+        if not marker.exists():
+            _sync_directory(marker.parent.parent)
+            offsets.write(np.zeros(1, dtype=np.int64).tobytes())
+            _commit_encoding(marker, identity, progress, files)
+        for (
+            stream,
+            boundaries,
+            labels,
+            modes,
+            base_atoms,
+            trace_tokens,
+        ) in _encoded_shards(tasks, workers, dictionary):
+            tokens.write(stream)
+            offsets.write((boundaries + position).tobytes())
+            splits.write(labels)
+            presentations.write(modes)
+            position += len(stream) // 2
+            progress["shards"] += 1
+            progress["documents"] += len(labels)
+            progress["tokens"] = position
+            progress["base_atoms"] += base_atoms
+            progress["trace_tokens"] += trace_tokens
+            if progress["shards"] % CHECKPOINT_SHARDS == 0:
+                _commit_encoding(marker, identity, progress, files)
+        _commit_encoding(marker, identity, progress, files)
 
 
 def _length_summary(histogram, rows):
@@ -333,51 +386,29 @@ def _length_summary(histogram, rows):
     )
 
 
-def _assemble(dataset, tasks, metadata):
-    """Stream complete shard streams and rebase their offsets for publication."""
+def _packed_summary(dataset, metadata, progress):
     cap = metadata["max_document_tokens"]
-    position = rows = base_atoms = trace_tokens = staged_bytes = 0
+    rows, position = progress["documents"], progress["tokens"]
     splits, eligible_splits, presentations, length_counts = (
         Counter() for _ in range(4)
     )
-    with (
-        (dataset / "tokens.u16").open("wb") as tokens,
-        (dataset / "offsets.i64").open("wb") as offsets,
-        (dataset / "split.u8").open("wb") as split_file,
-        (dataset / "presentation.u8").open("wb") as presentation_file,
-    ):
-        np.asarray([0], dtype=np.int64).tofile(offsets)
-        for _, expected, directory, _ in tasks:
-            result = load_manifest(directory / "manifest.json")
-            boundaries = np.fromfile(directory / "offsets.i64", dtype=np.int64)
-            lengths = np.diff(boundaries)
-            with (directory / "tokens.u16").open("rb") as handle:
-                shutil.copyfileobj(handle, tokens, length=1024 * 1024)
-            split_codes = np.fromfile(directory / "split.u8", dtype=np.uint8)
-            presentation_codes = np.fromfile(
-                directory / "presentation.u8", dtype=np.uint8
-            )
-            split_codes.tofile(split_file)
-            presentation_codes.tofile(presentation_file)
-            (boundaries[1:] + position).tofile(offsets)
-            position += result["tokens"]
-            rows += result["rows"]
-            base_atoms += result["base_atoms"]
-            trace_tokens += result["trace_tokens"]
-            staged_bytes += 2 * result["tokens"] + boundaries.nbytes + 2 * expected
-            unique, counts = np.unique(lengths, return_counts=True)
-            length_counts.update(dict(zip(unique.tolist(), counts.tolist())))
-            for name, code in SPLIT_CODES.items():
-                matching = split_codes == code
-                splits[name] += int(matching.sum())
-                eligible_splits[name] += int((matching & (lengths <= cap)).sum())
-            for name, code in PRESENTATION_CODES.items():
-                presentations[name] += int((presentation_codes == code).sum())
-    if not rows:
-        raise ValueError("No documents to encode")
-    write_manifest(
-        dataset / "packing.json", {**metadata, "documents": rows, "tokens": position}
-    )
+    offsets = np.memmap(dataset / "offsets.i64", np.int64, mode="r")
+    split = np.memmap(dataset / "split.u8", np.uint8, mode="r")
+    presentation = np.memmap(dataset / "presentation.u8", np.uint8, mode="r")
+    for start in range(0, rows, 1 << 17):
+        stop = min(start + (1 << 17), rows)
+        lengths = np.diff(offsets[start : stop + 1])
+        split_codes = split[start:stop]
+        presentation_codes = presentation[start:stop]
+        unique, counts = np.unique(lengths, return_counts=True)
+        length_counts.update(dict(zip(unique.tolist(), counts.tolist())))
+        for name, code in SPLIT_CODES.items():
+            matching = split_codes == code
+            splits[name] += int(matching.sum())
+            eligible_splits[name] += int((matching & (lengths <= cap)).sum())
+        for name, code in PRESENTATION_CODES.items():
+            presentations[name] += int((presentation_codes == code).sum())
+    base_atoms, trace_tokens = progress["base_atoms"], progress["trace_tokens"]
     return {
         "source": metadata["source"],
         "documents": rows,
@@ -392,6 +423,5 @@ def _assemble(dataset, tasks, metadata):
         "splits": dict(splits),
         "eligible_splits": dict(eligible_splits),
         "presentations": dict(presentations),
-        "staged_array_bytes": staged_bytes,
         "packed_array_bytes": 2 * position + 8 * (rows + 1) + 2 * rows,
     }

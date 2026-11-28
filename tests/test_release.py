@@ -9,25 +9,19 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
-import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
-from trace_fixtures import read_release_rows, tie_sidecar_lines, trace_config_text
+from trace_fixtures import read_release_rows, trace_config_text
 
 from pondera.chess import _rules as rules
-from pondera.chess.symmetry import reflect_uci
-from pondera.chess.vocabulary import MOVE, UCI_MOVE_TO_IDX
 from pondera.data.config import load_config, parse_recipe
 from pondera.data.dataset import (
-    DATA_ARRAYS,
     load_manifest,
-    read_root_rows,
     write_manifest,
 )
 from pondera.data.pipeline import (
     CollectionError,
     EngineTimeoutError,
-    load_trace_arrays,
     produce_shards,
     sample_root_settings,
     validate_release,
@@ -111,7 +105,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.result["shards"], 3)
         release = load_manifest(self.release / "release.json")
         self.assertEqual([shard["rows"] for shard in release["shards"]], [2, 2, 1])
-        self.assertEqual(release["format_version"], 12)
+        self.assertEqual(release["format_version"], 13)
         self.assertEqual(release["grammar_version"], 2)
         self.assertEqual(release["teacher"]["schema_version"], 3)
         self.assertEqual(
@@ -152,12 +146,11 @@ class ReleaseTests(unittest.TestCase):
         }
         for shard in load_manifest(self.release / "release.json")["shards"]:
             table = pq.read_table(self.release / shard["path"] / "data.parquet")
-            self.assertEqual(len(table.schema), 17)
+            self.assertEqual(len(table.schema), 15)
             for name, dtype in expected.items():
                 self.assertEqual(table.schema.field(name).type, dtype)
             for row in table.to_pylist():
                 self.assertEqual(len(row["trace_atom_ids"]), row["trace_atom_count"])
-                self.assertEqual(len(row["state_best"]), len(row["state_value"]))
                 self.assertTrue(row["trace_text"].endswith(" END"))
 
     def test_parallel_validation_matches_sequential(self):
@@ -165,53 +158,21 @@ class ReleaseTests(unittest.TestCase):
         parallel = validate_release(self.release, self.roots, workers=4)
         self.assertEqual(parallel, sequential)
 
-    def test_shards_have_arrays_champions_and_identical_suffixes(self):
+    def test_shards_store_legal_traces_and_final_answers(self):
         release = load_manifest(self.release / "release.json")
-        suffixes = {}
+        root_ids = set()
         for shard in release["shards"]:
             manifest, rows, arrays = verify_shard_files(self.release, shard)
             self.assertEqual(manifest["rows"], shard["rows"])
-            champions = {
-                row["root_id"]: row
-                for row in (
-                    json.loads(line)
-                    for line in (self.release / shard["path"] / "champions.jsonl")
-                    .read_text(encoding="utf-8")
-                    .splitlines()
-                    if line.strip()
-                )
-            }
-            for index, row in enumerate(rows):
-                length = int(arrays["trace_atom_count"][index])
-                tokens = arrays["trace_atom_ids"][index][:length]
-                program = replay(
-                    tokens,
-                    row["fen"],
-                    row["repetition"],
-                    teacher_width=1,
-                )
-                final = next(
-                    step for step in program.steps if step.operation == "final"
-                )
-                suffix = tuple(int(token) for token in tokens[final.start :])
-                key = row["root_id"]
-                self.assertEqual(suffixes.setdefault(key, suffix), suffix)
-                self.assertEqual(len(champions[key]["rounds"]), row["teacher_depth"])
-                thought = [
-                    step
-                    for step in program.steps
-                    if step.operation
-                    not in {"final", "final_evaluate", "final_pv", "end"}
-                ]
-                self.assertEqual(int(arrays["state_count"][index]), len(thought))
-        self.assertEqual(set(suffixes), {root["root_id"] for root in self.roots})
-        positions = [
-            item["row"]
-            for item in read_release_rows(self.release).values()
-            if item["row"]["split"] == "train"
-        ]
-        self.assertEqual(len(positions), len(CASES))
-        self.assertGreater(positions[0]["trace_atom_count"], 0)
+            self.assertEqual(
+                {path.name for path in (self.release / shard["path"]).iterdir()},
+                {"data.parquet", "manifest.json"},
+            )
+            for row, tokens in zip(rows, arrays["trace_atom_ids"], strict=True):
+                program = replay(tokens, row["fen"], row["repetition"], teacher_width=1)
+                self.assertEqual(row["final_move"], program.final_move)
+                root_ids.add(row["root_id"])
+        self.assertEqual(root_ids, {root["root_id"] for root in self.roots})
 
     def test_resume_and_shard_recovery(self):
 
@@ -563,6 +524,11 @@ class FailureIsolationTests(unittest.TestCase):
         with self.assertRaises(CollectionError):
             self.produce(provider)
 
+        release = self.run / "release"
+        abandoned = release / f".shard-000001.{'a' * 32}.tmp"
+        unrelated = release / f".shard-000002.{'b' * 32}.tmp"
+        abandoned.mkdir()
+        unrelated.mkdir()
         # A range-limited run that only republishes finished shards must not
         # wipe the failed root's retry budget.
         result = produce_shards(
@@ -576,6 +542,8 @@ class FailureIsolationTests(unittest.TestCase):
             end_shard=2,
         )
         self.assertEqual(result["pending"], 1)
+        self.assertFalse(abandoned.exists())
+        self.assertTrue(unrelated.is_dir())
 
         provider, calls = self.flaky(fail_id, times=10)
         with self.assertRaises(CollectionError):
@@ -828,48 +796,6 @@ joint = [{width = 1, depth = 4, probability = 1.0}]
                     shard_size=2,
                     workers=1,
                 )
-
-    def test_tied_wide_round_releases_with_first_come_state(self):
-        with tempfile.TemporaryDirectory() as directory:
-            config, roots, run, provider = build_run(
-                directory,
-                cases=("middlegame_black_w3",),
-                width=3,
-                sidecar_mutator=tie_sidecar_lines,
-                recipe_text="[recipe]\npresentations = {full = 1.0}",
-            )
-            base = run
-            produce_shards(
-                roots,
-                base / "release",
-                config,
-                sidecar_for_root=provider,
-                shard_size=1,
-                workers=1,
-            )
-            validation = validate_release(base / "release", roots, workers=1)
-            self.assertTrue(validation["ok"])
-            shard = base / "release" / "shard-000000"
-            arrays = load_trace_arrays(shard, DATA_ARRAYS)
-            self.assertEqual(arrays["trace_atom_ids"].dtype, np.int32)
-            self.assertEqual(arrays["trace_atom_count"].dtype, np.int32)
-            self.assertEqual(arrays["state_count"].dtype, np.int32)
-            for name in ("state_best", "state_value"):
-                self.assertEqual(arrays[name].dtype, np.int32)
-            rows = read_root_rows(shard)
-            full = next(
-                index for index, row in enumerate(rows) if row["presentation"] == "full"
-            )
-            tokens = arrays["trace_atom_ids"][full]
-            program = replay(tokens, rows[full]["fen"], rows[full]["repetition"], 3)
-            depths = [
-                index
-                for index, step in enumerate(program.steps)
-                if step.operation == "depth"
-            ]
-            best = arrays["state_best"][full]
-            kept = MOVE + UCI_MOVE_TO_IDX[reflect_uci("f6e4")]
-            self.assertEqual(int(best[depths[1] - 1]), kept)
 
 
 if __name__ == "__main__":

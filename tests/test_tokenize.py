@@ -45,7 +45,7 @@ from pondera.data.merge_profile import (
 )
 from pondera.data.packing import PackedDocuments
 from pondera.data.pipeline import EngineTimeoutError, produce_shards, validate_release
-from pondera.data.tokenize import encode_dataset, merge_and_encode
+from pondera.data.tokenize import CHECKPOINT_SHARDS, encode_dataset, merge_and_encode
 from pondera.data.trace_encoding import TraceEncoder, encode_traces
 
 
@@ -435,6 +435,42 @@ class TokenizeTests(unittest.TestCase):
             load_manifest(parallel / "packing.json"),
             load_manifest(serial / "packing.json"),
         )
+
+    def test_resume_discards_array_tails_after_the_committed_prefix(self):
+        source = self.root / "ordered"
+        source.mkdir()
+        manifest = load_manifest(self.source / "release.json")
+        tables = [pq.read_table(path) for path, _, _ in parquet_sources(self.source)]
+        rows = pa.concat_tables(tables)
+        shards = []
+        for index in range(CHECKPOINT_SHARDS + 2):
+            path = source / f"{index:06d}.parquet"
+            pq.write_table(rows.slice(index % rows.num_rows, 1), path)
+            shards.append({"path": path.name, "rows": 1})
+        write_manifest(source / "release.json", {**manifest, "shards": shards})
+        output = self.root / "resumed"
+        missing = source / shards[-1]["path"]
+        moved = self.root / missing.name
+        missing.rename(moved)
+        with self.assertRaises(FileNotFoundError):
+            encode_dataset(source, output, self.dictionary)
+
+        workspace = self.root / ".resumed.encoding"
+        cursor = load_manifest(workspace / "progress.json")["progress"]
+        self.assertEqual(cursor["shards"], CHECKPOINT_SHARDS)
+        self.assertGreater(
+            (workspace / "packed" / "offsets.i64").stat().st_size,
+            (cursor["documents"] + 1) * np.dtype(np.int64).itemsize,
+        )
+        moved.rename(missing)
+        result = encode_dataset(source, output, self.dictionary, workers=2)
+        self.assertEqual(result["reused_shards"], CHECKPOINT_SHARDS)
+        self.assertFalse(workspace.exists())
+
+        clean = self.root / "clean"
+        encode_dataset(source, clean, self.dictionary)
+        for name in ("tokens.u16", "offsets.i64", "split.u8", "presentation.u8"):
+            self.assertEqual((output / name).read_bytes(), (clean / name).read_bytes())
 
     def test_profile_preserves_splits_and_optional_empty_holdout(self):
         document, dictionaries = build_profile(

@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import signal
 from pathlib import Path
 
 from pondera.data.config import DEFAULT_CONFIG_PATH, load_config
@@ -19,6 +20,14 @@ def main():
         help="Use a local input for a configured source",
     )
     prepare.add_argument("--cache", type=Path)
+    prepare.add_argument("--output", type=Path)
+    modes = prepare.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--stage-only", action="store_true", help="Cache the pinned sources and stop"
+    )
+    modes.add_argument(
+        "--offline", action="store_true", help="Use the staged pinned source cache"
+    )
     curate = commands.add_parser("curate", help="Produce traces from a prepared pool")
     curate.add_argument("--input", required=True, type=Path)
     curate.add_argument("--engine", default="stockfish")
@@ -33,20 +42,33 @@ def main():
     )
     for command in (prepare, curate, encode):
         command.add_argument("--config", default=DEFAULT_CONFIG_PATH, type=Path)
-        command.add_argument("--output", required=True, type=Path)
+        if command is not prepare:
+            command.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     config = load_config(args.config)
     if args.command == "prepare":
-        from pondera.data.roots import prepare_pool
+        from pondera.data.roots import prepare_pool, stage_sources
         from pondera.data.roots.pool import POOL_FILE
 
+        if args.stage_only:
+            if args.cache is None or args.input or args.output is not None:
+                parser.error(
+                    "--stage-only requires --cache and takes no --input or --output"
+                )
+            stage_sources(config, args.cache)
+            print(json.dumps({"source_cache": str(args.cache)}, indent=2))
+            return
+        if args.output is None:
+            parser.error("prepare requires --output")
         inputs = {}
         for value in args.input:
             name, separator, path = value.partition("=")
             if not separator or not name or not path or name in inputs:
                 parser.error("--input requires distinct SOURCE=PATH values")
             inputs[name] = Path(path)
-        manifest = prepare_pool(config, args.output, inputs=inputs, cache=args.cache)
+        manifest = prepare_pool(
+            config, args.output, inputs=inputs, cache=args.cache, offline=args.offline
+        )
         result = {
             "root_pool": str(args.output / POOL_FILE),
             "roots": sum(manifest["counts"].values()),
@@ -55,7 +77,11 @@ def main():
     elif args.command == "curate":
         from pondera.data.pipeline import run_pipeline
 
-        result = run_pipeline(config, args.input, args.output, engine=args.engine)
+        previous_handler = signal.signal(signal.SIGTERM, signal.default_int_handler)
+        try:
+            result = run_pipeline(config, args.input, args.output, engine=args.engine)
+        finally:
+            signal.signal(signal.SIGTERM, previous_handler)
     else:
         from pondera.data.tokenize import merge_and_encode
 

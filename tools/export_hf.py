@@ -1,10 +1,12 @@
 """Export the shared eleven-column Hugging Face projection of a trace release."""
 
 import argparse
+import fcntl
 import json
+import shutil
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import pyarrow as pa
@@ -12,9 +14,9 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from pondera.data.dataset import (
-    DATA_FORMAT_VERSION,
     HF_COLUMNS,
     HF_SCHEMA,
+    READABLE_DATA_FORMATS,
     TRACE_SCHEMA,
     parquet_sources,
     read_release,
@@ -117,6 +119,25 @@ class _SplitParts:
             self._finish()
 
 
+@contextmanager
+def _export_stage(output):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    lock = output.with_name(f".{output.name}.export.lock")
+    with lock.open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        if output.exists():
+            raise FileExistsError(output)
+        stage = output.with_name(f".{output.name}.exporting")
+        if stage.exists():
+            shutil.rmtree(stage)
+        stage.mkdir()
+        try:
+            yield stage
+        finally:
+            if stage.exists():
+                shutil.rmtree(stage)
+
+
 def export_hf(release, output, batch_size=1024, *, max_part_bytes=MAX_PART_BYTES):
     """Write ordered split parts, bounded by bytes except for single rows."""
     if batch_size < 1 or max_part_bytes < 1:
@@ -127,16 +148,16 @@ def export_hf(release, output, batch_size=1024, *, max_part_bytes=MAX_PART_BYTES
     manifest = read_release(release)
     if not manifest or not manifest.get("shards"):
         raise ValueError(f"Release has no completed shards: {release}")
-    for field, expected in (
-        ("format_version", DATA_FORMAT_VERSION),
-        ("grammar_version", TRACE_GRAMMAR_VERSION),
-    ):
-        if manifest.get(field) != expected:
-            raise ValueError(f"Unsupported release {field}: {manifest.get(field)}")
-    output.parent.mkdir(parents=True, exist_ok=True)
+    if manifest.get("format_version") not in READABLE_DATA_FORMATS:
+        raise ValueError(
+            f"Unsupported release format_version: {manifest.get('format_version')}"
+        )
+    if manifest.get("grammar_version") != TRACE_GRAMMAR_VERSION:
+        raise ValueError(
+            f"Unsupported release grammar_version: {manifest.get('grammar_version')}"
+        )
     counts = Counter()
-    with TemporaryDirectory(prefix=f".{output.name}-", dir=output.parent) as work:
-        stage = Path(work) / "export"
+    with _export_stage(output) as stage:
         directory = stage / "data"
         directory.mkdir(parents=True)
         splits = {
@@ -146,7 +167,12 @@ def export_hf(release, output, batch_size=1024, *, max_part_bytes=MAX_PART_BYTES
         try:
             for path, expected, _ in parquet_sources(release, manifest):
                 with pq.ParquetFile(path) as source:
-                    if source.schema_arrow != TRACE_SCHEMA:
+                    schema = source.schema_arrow
+                    if any(
+                        schema.get_field_index(name) < 0
+                        or schema.field(name).type != TRACE_SCHEMA.field(name).type
+                        for name in (*HF_COLUMNS, "split")
+                    ):
                         raise ValueError(
                             f"Shard schema differs from the release contract: {path}"
                         )
