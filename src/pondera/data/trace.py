@@ -1513,32 +1513,21 @@ def parse_sidecar(lines, teacher_width=1, source="<sidecar>"):
         rank = end_event.get("rank")
         if not isinstance(rank, list) or len(rank) != effective_width:
             raise SynthesisError(f"round {round_number} rank is invalid")
-        previous_raw = None
+        # Rank entries follow the engine's root order. With Syzygy tablebases
+        # active, Stockfish groups root moves by TB rank before the search, so
+        # the reported order need not be sorted by raw and the top entry need
+        # not carry the largest raw. Each entry is still validated
+        # structurally here, and matched against an exact establishing
+        # candidate of its own move below.
         for entry in rank:
             if not isinstance(entry, dict):
                 raise SynthesisError("round_end.rank entry is not an object")
             _text(entry.get("move"), "round_end.rank.move")
-            raw, cp, wdl = _check_cp_wdl(entry, value_mate, max_ply, "round_end.rank")
-            if previous_raw is not None and raw > previous_raw:
-                raise SynthesisError("round_end.rank is not sorted by raw")
-            previous_raw = raw
+            _check_cp_wdl(entry, value_mate, max_ply, "round_end.rank")
             pv = entry.get("pv")
             if not isinstance(pv, list) or not pv or pv[0] != entry["move"]:
                 raise SynthesisError("round_end.rank.pv does not start with its move")
             _legal_line(fen, 1, [str(move) for move in pv])
-        top = rank[0]
-        top_raw, top_cp, top_wdl = _check_cp_wdl(
-            top, value_mate, max_ply, "round_end.rank[0]"
-        )
-        establishing = max(
-            accepted_by_round[round_number].values(), key=lambda event: event["raw"]
-        )
-        if top_raw != establishing["raw"]:
-            raise SynthesisError("rank[0].raw differs from the accepted attempts")
-        if "cp" in establishing and top_cp != establishing["cp"]:
-            raise SynthesisError("rank[0].cp differs from the accepted attempts")
-        if "wdl" in establishing and list(top_wdl) != list(establishing["wdl"]):
-            raise SynthesisError("rank[0].wdl differs from the accepted attempts")
 
     # Every candidate and frontier belongs to an attempt of its round.
     for event in events:
@@ -2171,10 +2160,11 @@ class _Synthesis:
                 raise SynthesisError(
                     "the written value of the round champion differs from the rank"
                 )
-            if max(self.root_scores.values()) > top["raw"]:
-                raise SynthesisError(
-                    "a written root candidate exceeds the round champion"
-                )
+            # The engine's rank, not the written values, names the round
+            # champion: with Syzygy tablebases active, the reported move order
+            # follows TB rank rather than raw, so a written candidate may
+            # carry a better raw than rank[0]. The round evaluation still
+            # reports the engine's champion value.
             self._write_eval(
                 _thought_token(
                     top["raw"],
