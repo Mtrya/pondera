@@ -2016,14 +2016,16 @@ class _Synthesis:
                     )
                 token = mate_token(0, len(child_path) % 2 == 1)
             else:
-                # A draw is a rule verdict, not an engine score. Deeper nodes
-                # return VALUE_DRAW with the +-1 tie-break, but qsearch does
-                # not detect stalemate, so a depth-zero stalemate leaf carries
-                # its static evaluation instead.
-                if depth > 0 and abs(raw) > 1:
-                    raise SynthesisError(
-                        "a non-leaf rule draw child has a non-draw score"
-                    )
+                # A draw is a rule verdict, not an engine score: the written
+                # value is the tracker's verdict, whatever the engine scored.
+                # The tracker's repetition key uses only legally playable
+                # en-passant squares (FIDE position identity), while the
+                # engine's Zobrist key also distinguishes positions whose
+                # en-passant capture is merely pseudo-legal (for example when
+                # the capturing pawn is pinned). A child can therefore be a
+                # repetition draw to the tracker while the engine searched it
+                # on and recorded an arbitrary score; no engine-score check
+                # applies here.
                 token = VALUE + value_bin(0.0)
             self._record_root_candidate(candidate)
             self._write_eval(token)
