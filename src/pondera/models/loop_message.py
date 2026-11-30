@@ -1,4 +1,4 @@
-"""Modules for looped segment variants: cross-pass messages and LoopRes static keys."""
+"""Cross-pass gated message for repeated segments."""
 
 import math
 
@@ -8,16 +8,16 @@ from torch.nn import functional as F
 
 
 class LoopMessage(nn.Module):
-    """Inkling 2 Mini style message between loop passes.
+    """Gated cross-pass message between repeated segment passes.
 
     Retrieves one message from the previous pass's exported ``(value, inverse_rms)``
     groups -- a plain normalization for one group, a learned attention over the
     groups otherwise -- and merges it into the current state with a low-rank,
     state-dependent gated update ``(1 - forget) * current + gain * message``.
 
-    Fixed for from-scratch training with Hyperball Muon: the gate projection keeps a
-    small random init and the gain bias starts away from zero, so gradients reach the
-    previous pass at step 0.
+    Initialized for from-scratch training with Hyperball Muon: the gate projection
+    keeps a small random init and the gain bias starts away from zero, so gradients
+    reach the previous pass at step 0.
     """
 
     def __init__(self, width: int, rank: int = 16, gain_bias: float = 0.25):
@@ -84,72 +84,3 @@ class LoopMessage(nn.Module):
                     f"{key}/effective", probs.square().sum(-1).reciprocal()
                 )
         return ((1.0 - forget) * current.float() + gain * message).to(current.dtype)
-
-
-class LoopResStaticKeys(nn.Module):
-    """LoopRes factorized static source keys.
-
-    Every readable source carries a fixed ``N(0, 1)`` key vector; a read's per-source
-    logit bias is the key's dot product with that read's query. The keys are 1D
-    parameters, so ``split_parameters`` routes them to AdamW instead of Hyperball.
-    """
-
-    def __init__(
-        self, width: int, num_passes: int, entry_sources: int, loop_groups: int
-    ):
-        super().__init__()
-        if min(num_passes, entry_sources, loop_groups) < 1:
-            raise ValueError(
-                "LoopRes needs at least one pass, entry source and loop group"
-            )
-        self.loop_groups = loop_groups
-        self.entry_keys = nn.ParameterList(
-            nn.Parameter(torch.randn(width)) for _ in range(entry_sources)
-        )
-        self.block_keys = nn.ModuleList(
-            nn.ParameterList(
-                nn.Parameter(torch.randn(width)) for _ in range(loop_groups)
-            )
-            for _ in range(num_passes)
-        )
-        self.update_keys = nn.ModuleList(
-            nn.ParameterList(
-                nn.Parameter(torch.randn(width)) for _ in range(loop_groups)
-            )
-            for _ in range(num_passes)
-        )
-
-    def bias_for_read(
-        self,
-        struct_query: torch.Tensor,
-        pass_index: int,
-        completed_in_pass: int,
-        has_partial: bool,
-        has_previous: bool,
-    ) -> torch.Tensor:
-        """Logit biases for a read over ``(*sources, *previous)`` in source order.
-
-        The sources are the entry groups followed by this pass's completed groups;
-        the partial group's key is the update key of the block it belongs to, clamped
-        to the last block. ``has_previous`` appends the previous pass's groups.
-        """
-        keys = [*self.entry_keys, *self.block_keys[pass_index][:completed_in_pass]]
-        if has_partial:
-            keys.append(
-                self.update_keys[pass_index][
-                    min(completed_in_pass, self.loop_groups - 1)
-                ]
-            )
-        if has_previous:
-            keys.extend(self.block_keys[pass_index - 1])
-        return torch.stack(keys, dim=0).float() @ struct_query.float()
-
-    def bias_for_exit(
-        self, struct_query: torch.Tensor, final_pass_index: int, has_previous: bool
-    ) -> torch.Tensor:
-        """Logit biases for the loop-exit readout over the entry groups, the final
-        pass's groups and, when present, the previous pass's groups."""
-        keys = [*self.entry_keys, *self.block_keys[final_pass_index]]
-        if has_previous:
-            keys.extend(self.block_keys[final_pass_index - 1])
-        return torch.stack(keys, dim=0).float() @ struct_query.float()

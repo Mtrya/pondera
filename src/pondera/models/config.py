@@ -18,24 +18,16 @@ class SegmentConfig:
 
 
 DIMENSIONS = ("hidden_size", "intermediate_size", "num_heads", "num_kv_heads")
-LOOP_MODES = (
-    "shared_depth_read",
-    "carry_forward",
-    "carry_forward_modulated",
-    "loopres",
-    "gated_message",
-)
 MODEL_SETTINGS = {
     *DIMENSIONS,
     "segments",
     "block_attn_res",
     "factorized_move_head",
-    "loop_mode",
     "loop_gate_rank",
 }
 
 
-def _parse_segments(segments, block_attn_res, loop_mode):
+def _parse_segments(segments):
     if not isinstance(segments, list) or not segments:
         raise ValueError("[model] segments must be a nonempty array of tables")
     parsed = []
@@ -45,26 +37,12 @@ def _parse_segments(segments, block_attn_res, loop_mode):
         repeat = segment.get("repeat", 1)
         if type(repeat) is not int or repeat < 1:
             raise ValueError("Segment repeat must be a positive integer")
-        if (
-            repeat > 1
-            and not block_attn_res
-            and loop_mode in ("shared_depth_read", "loopres")
-        ):
-            raise ValueError(f"Repeated segments in {loop_mode} require Block AttnRes")
         blocks = segment.get("blocks")
         if not isinstance(blocks, list) or not blocks:
             raise ValueError("A model segment requires a nonempty blocks array")
         parsed.append(
             SegmentConfig(repeat, tuple(_parse_block(block) for block in blocks))
         )
-    if loop_mode == "loopres":
-        for index, segment in enumerate(parsed):
-            if segment.repeat > 1 and any(
-                not prior.blocks[-1].group_end for prior in parsed[:index]
-            ):
-                raise ValueError(
-                    "Segments before a repeated loopres segment must end a group"
-                )
     return tuple(parsed)
 
 
@@ -108,15 +86,8 @@ def validate_model_config(config):
     for name in ("block_attn_res", "factorized_move_head"):
         if type(config.get(name, False)) is not bool:
             raise ValueError(f"[model] {name} must be a boolean")
-    loop_mode = config.get("loop_mode", "shared_depth_read")
-    if not isinstance(loop_mode, str) or loop_mode not in LOOP_MODES:
-        raise ValueError(f"[model] loop_mode must be one of {', '.join(LOOP_MODES)}")
     if "loop_gate_rank" in config:
         rank = config["loop_gate_rank"]
         if type(rank) is not int or rank < 1:
             raise ValueError("[model] loop_gate_rank must be a positive integer")
-        if loop_mode != "gated_message":
-            raise ValueError("[model] loop_gate_rank requires gated_message")
-    return _parse_segments(
-        config.get("segments"), config.get("block_attn_res", False), loop_mode
-    )
+    return _parse_segments(config.get("segments"))

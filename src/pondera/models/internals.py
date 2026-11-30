@@ -43,9 +43,6 @@ def attach(model, internals):
     model.internals = internals
     for read in model.depth_reads:
         read.internals = internals
-    if model.loop_exit_reads is not None:
-        for read in model.loop_exit_reads.values():
-            read.internals = internals
     if model.loop_messages is not None:
         for messages in model.loop_messages.values():
             for message in messages:

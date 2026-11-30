@@ -1,4 +1,4 @@
-"""Pondera's causal transformer with shared execution of consecutive blocks."""
+"""Pondera's causal transformer with gated cross-pass messages on repeated segments."""
 
 from itertools import repeat
 
@@ -10,53 +10,30 @@ from torch.utils.checkpoint import checkpoint
 from pondera.models.block_attn_res import DepthRead, summarize
 from pondera.models.config import validate_model_config
 from pondera.models.delta import KimiDeltaAttention
-from pondera.models.loop_modules import LoopMessage, LoopResStaticKeys
+from pondera.models.loop_message import LoopMessage
 from pondera.models.move_head import FactorizedMoveHead
 from pondera.models.navigation import navigation_sources, navigation_table
 from pondera.models.softmax import CausalSelfAttention, RMSNorm, situ_glu
 from pondera.models.temporal_navigation import NavigationRead
 
-CARRY_FORWARD_MODES = ("carry_forward", "carry_forward_modulated")
-LOGICAL_DEPTH_MODES = (*CARRY_FORWARD_MODES, "loopres")
-
 
 class Block(nn.Module):
-    def __init__(
-        self, width, intermediate_size, num_heads, num_kv_heads, attention, passes=1
-    ):
+    def __init__(self, width, intermediate_size, num_heads, num_kv_heads, attention):
         super().__init__()
-        self.passes = passes
-        self.norm_attention = (
-            RMSNorm(width)
-            if passes == 1
-            else nn.ModuleList(RMSNorm(width) for _ in range(passes))
-        )
+        self.norm_attention = RMSNorm(width)
         self.attention = (
             CausalSelfAttention(width, num_heads, num_kv_heads)
             if attention == "softmax"
-            else KimiDeltaAttention(width, num_heads, num_kv_heads, passes=passes)
+            else KimiDeltaAttention(width, num_heads, num_kv_heads)
         )
-        self.norm_ffn = (
-            RMSNorm(width)
-            if passes == 1
-            else nn.ModuleList(RMSNorm(width) for _ in range(passes))
-        )
+        self.norm_ffn = RMSNorm(width)
         self.gate = nn.Linear(width, intermediate_size, bias=False)
         self.up = nn.Linear(width, intermediate_size, bias=False)
         self.down = nn.Linear(intermediate_size, width, bias=False)
-        if passes > 1:
-            self.attn_scale = nn.ParameterList(
-                nn.Parameter(torch.ones(width)) for _ in range(passes)
-            )
-            self.ffn_scale = nn.ParameterList(
-                nn.Parameter(torch.ones(width)) for _ in range(passes)
-            )
 
-    def feed_forward(self, x, pass_index=0):
-        norm = self.norm_ffn if self.passes == 1 else self.norm_ffn[pass_index]
-        x = norm(x)
-        update = self.down(situ_glu(self.gate(x), self.up(x)))
-        return update if self.passes == 1 else update * self.ffn_scale[pass_index]
+    def feed_forward(self, x):
+        x = self.norm_ffn(x)
+        return self.down(situ_glu(self.gate(x), self.up(x)))
 
 
 class PonderaModel(nn.Module):
@@ -67,14 +44,11 @@ class PonderaModel(nn.Module):
         segments = validate_model_config(settings)
         self.vocab_size = vocab_size
         self.activation_checkpointing = False
-        self.loop_mode = settings.get("loop_mode", "shared_depth_read")
         self.block_configs = tuple(
             block for segment in segments for block in segment.blocks
         )
         self.segment_sizes = tuple(len(segment.blocks) for segment in segments)
-        self.trained_repetitions = self.repetitions = tuple(
-            segment.repeat for segment in segments
-        )
+        self.repetitions = tuple(segment.repeat for segment in segments)
         self.loop_segments = tuple(
             index
             for index, segment in enumerate(settings["segments"])
@@ -92,9 +66,6 @@ class PonderaModel(nn.Module):
                 settings["num_heads"],
                 settings["num_kv_heads"],
                 spec.attention,
-                passes=segment.repeat
-                if self.loop_mode == "carry_forward_modulated"
-                else 1,
             )
             for segment in segments
             for spec in segment.blocks
@@ -107,21 +78,9 @@ class PonderaModel(nn.Module):
         )
         self.depth_reads = nn.ModuleList()
         if settings.get("block_attn_res", False):
-            positions = []
-            start = 0
-            final_position = 2 * len(self.blocks)
-            for size, count in zip(
-                self.segment_sizes, self.trained_repetitions, strict=True
-            ):
-                end = start + 2 * size
-                reads = count if self.loop_mode in LOGICAL_DEPTH_MODES else 1
-                positions.extend(list(range(start, end)) * reads)
-                start = end
-            # Position zero has no initial read. On later passes it shares the
-            # terminal position's label, which is otherwise only used in pass one.
-            for position in (*positions[1:], final_position):
+            for position in range(1, 2 * len(self.blocks) + 1):
                 read = DepthRead(width)
-                read.internals_position = position or final_position
+                read.internals_position = position
                 self.depth_reads.append(read)
         self.navigation = nn.ModuleDict(
             {
@@ -138,55 +97,26 @@ class PonderaModel(nn.Module):
         self._configure_loops(width, settings.get("loop_gate_rank", 16), segments)
 
     def _configure_loops(self, width, gate_rank, segments):
-        repeated = any(count > 1 for count in self.trained_repetitions)
-        self.loop_exit_reads = None
         self.loop_messages = None
         self.loop_exit_messages = None
-        if repeated and self.loop_mode == "loopres":
-            self.loop_struct_queries = nn.ModuleDict()
-            self.loop_static_keys = nn.ModuleDict()
-            self.loop_exit_reads = nn.ModuleDict()
-            self.loop_exit_struct_queries = nn.ParameterDict()
-        elif repeated and self.loop_mode == "gated_message":
-            self.loop_messages = nn.ModuleDict()
-            self.loop_exit_messages = nn.ModuleDict()
-        else:
+        if not any(segment.repeat > 1 for segment in segments):
             return
-
-        entry_sources = 1
+        self.loop_messages = nn.ModuleDict()
+        self.loop_exit_messages = nn.ModuleDict()
         position = 0
         for index, segment in enumerate(segments):
-            key = str(index)
             size = len(segment.blocks)
-            count = segment.repeat
-            group_ends = sum(block.group_end for block in segment.blocks)
-            exit_position = f"{position + 2 * size}/exit"
-            if count > 1 and self.loop_exit_reads is not None:
-                loop_groups = group_ends + (not segment.blocks[-1].group_end)
-                self.loop_struct_queries[key] = nn.ParameterList(
-                    nn.Parameter(torch.zeros(width)) for _ in range(2 * size * count)
-                )
-                self.loop_static_keys[key] = LoopResStaticKeys(
-                    width,
-                    num_passes=count,
-                    entry_sources=entry_sources,
-                    loop_groups=loop_groups,
-                )
-                self.loop_exit_reads[key] = DepthRead(width)
-                self.loop_exit_reads[key].internals_position = exit_position
-                self.loop_exit_struct_queries[key] = nn.Parameter(torch.zeros(width))
-                entry_sources += 1
-            else:
-                entry_sources += group_ends
-            if count > 1 and self.loop_messages is not None:
+            if segment.repeat > 1:
+                key = str(index)
                 messages = nn.ModuleList(
                     LoopMessage(width, rank=gate_rank) for _ in range(2 * size)
                 )
                 for sublayer, message in enumerate(messages):
                     message.internals_position = position + sublayer
                 self.loop_messages[key] = messages
-                self.loop_exit_messages[key] = LoopMessage(width, rank=gate_rank)
-                self.loop_exit_messages[key].internals_position = exit_position
+                exit_message = LoopMessage(width, rank=gate_rank)
+                exit_message.internals_position = f"{position + 2 * size}/exit"
+                self.loop_exit_messages[key] = exit_message
             position += 2 * size
 
     def override_repetitions(self, repetitions):
@@ -198,18 +128,13 @@ class PonderaModel(nn.Module):
             raise ValueError(
                 "A positive repetition override requires exactly one segment with an explicit repeat"
             )
-        if (
-            repetitions > 1
-            and not self.depth_reads
-            and self.loop_mode in ("shared_depth_read", "loopres")
-        ):
-            raise ValueError("Repeated segments require Block AttnRes")
         index = self.loop_segments[0]
-        if (
-            self.loop_mode in LOGICAL_DEPTH_MODES
-            and repetitions > self.trained_repetitions[index]
+        if repetitions > 1 and (
+            self.loop_messages is None or str(index) not in self.loop_messages
         ):
-            raise ValueError("Repetition override exceeds the trained repeat")
+            raise ValueError(
+                "Repeated execution requires a segment trained with repeat > 1"
+            )
         self.repetitions = (
             *self.repetitions[:index],
             repetitions,
@@ -236,9 +161,7 @@ class PonderaModel(nn.Module):
             return None
         if self.depth_reads:
             embedding = embedding.float()
-        first_block = self.blocks[0]
-        first_norm = first_block.norm_attention
-        eps = (first_norm if first_block.passes == 1 else first_norm[0]).eps
+        eps = self.blocks[0].norm_attention.eps
         if (
             embedding.device.type == "npu"
             and embedding.dtype == self.value_rms_scale.dtype == torch.float32
@@ -253,37 +176,16 @@ class PonderaModel(nn.Module):
             * torch.rsqrt(embedding.float().square().mean(dim=-1, keepdim=True) + eps)
         ).to(embedding.dtype)
 
-    def _read(self, position, residual, sources, partial_start, previous, loopres=None):
-        if not self.depth_reads or (position == 0 and loopres is None):
+    def _read(self, position, residual, sources, partial_start):
+        if not self.depth_reads or position == 0:
             return residual
         if partial_start is not None:
             sources = (*sources, summarize(residual - partial_start))
-        if loopres is not None:
-            segment, query_index, pass_index, completed_in_pass = loopres
-            bias = self.loop_static_keys[segment].bias_for_read(
-                self.loop_struct_queries[segment][query_index],
-                pass_index,
-                completed_in_pass,
-                partial_start is not None,
-                has_previous=bool(previous),
-            )
-            if position == 0:
-                # The initial attention has only the embedding as a source.
-                return sources[0][0] * bias.softmax(dim=-1)[0]
-            return self.depth_reads[position - 1](
-                None, (*sources, *previous), bias=bias
-            )
-        read = self.depth_reads[position - 1]
-        if not previous:
-            return read(residual, sources)
-        earlier = sum(value for value, _ in previous)
-        # Center the prior pass's contributions so a uniform read gives the current residual.
-        return read(residual + earlier, (*sources, *previous)) - earlier
+        return self.depth_reads[position - 1](residual, sources)
 
     def _block(
         self,
         index,
-        depth_position,
         pass_index,
         residual,
         sources,
@@ -296,33 +198,21 @@ class PonderaModel(nn.Module):
         cache,
         navigation_reads,
         host_tokens,
-        loopres,
         message,
     ):
         block = self.blocks[index]
         spec = self.block_configs[index]
+        depth_position = 2 * index
         attention_cache, navigation_cache = (None, None) if cache is None else cache
         partial_start = group_start if has_partial_group else None
         if self.internals is not None:
             self.internals.pass_index = pass_index + 1
-        read_previous = previous if message is None else ()
-        x = self._read(
-            depth_position, residual, sources, partial_start, read_previous, loopres
-        )
+        x = self._read(depth_position, residual, sources, partial_start)
         if message is not None:
             segment, sublayer = message
             x = self.loop_messages[segment][sublayer](x, previous)
-        modulated = block.passes > 1
-        norm_attention = (
-            block.norm_attention[pass_index] if modulated else block.norm_attention
-        )
-        x = norm_attention(x)
+        x = block.norm_attention(x)
         attention = block.attention
-        attention_options = (
-            {"pass_index": pass_index}
-            if modulated and isinstance(attention, KimiDeltaAttention)
-            else {}
-        )
         if spec.value_source == "token_embedding":
             q, k, v = attention._project(x, value_input=token_values)
             if prepared is None:
@@ -333,22 +223,15 @@ class PonderaModel(nn.Module):
                 attended = attention.attend_projected(q, k, v, prepared)
         elif prepared is None:
             attended, attention_cache = attention.forward_cached(
-                x, cu_seqlens, attention_cache, **attention_options
+                x, cu_seqlens, attention_cache
             )
         else:
-            attended = attention(x, prepared, **attention_options)
-        if modulated:
-            attended = attended * block.attn_scale[pass_index]
+            attended = attention(x, prepared)
         residual = residual + attended
-        if loopres is not None:
-            segment, query_index, _, completed_in_pass = loopres
-            loopres = segment, query_index + 1, pass_index, completed_in_pass
-        x = self._read(
-            depth_position + 1, residual, sources, group_start, read_previous, loopres
-        )
+        x = self._read(depth_position + 1, residual, sources, group_start)
         if message is not None:
             x = self.loop_messages[segment][sublayer + 1](x, previous)
-        residual = residual + block.feed_forward(x, pass_index)
+        residual = residual + block.feed_forward(x)
         if spec.navigation:
             navigation = self.navigation[str(index)]
             if prepared is None:
@@ -389,52 +272,31 @@ class PonderaModel(nn.Module):
         sources = (summarize(embedding),) if self.depth_reads else ()
         if self.internals is not None:
             self.internals.rms("residual/embedding", residual)
-        offset = logical_offset = 0
-        carry_forward = self.loop_mode in CARRY_FORWARD_MODES
-        logical_depth = self.loop_mode in LOGICAL_DEPTH_MODES
-        shared_depth = self.loop_mode == "shared_depth_read"
+        offset = 0
 
         for segment, (size, count) in enumerate(
             zip(self.segment_sizes, self.repetitions, strict=True)
         ):
             segment_key = str(segment)
-            loopres = (
-                self.loop_exit_reads is not None and segment_key in self.loop_exit_reads
-            )
             gated = self.loop_messages is not None and segment_key in self.loop_messages
-            close_partial = loopres or (count > 1 and (carry_forward or gated))
+            close_partial = count > 1 and gated
             observe = self.internals is not None and segment in self.loop_segments
             entry = residual, group_start, sources
             previous = ()
             if observe:
                 self.internals.rms(f"residual/seg{segment}/entry", residual)
             for pass_index in range(count):
-                if not carry_forward:
-                    residual, group_start, sources = entry
+                residual, group_start, sources = entry
                 has_next_pass = pass_index + 1 < count
-                export = loopres or ((gated or shared_depth) and has_next_pass)
+                export = gated and has_next_pass
                 pass_group_start = residual
                 deltas = []
-                depth_start = (
-                    logical_offset + pass_index * size if logical_depth else offset
-                )
                 for local in range(size):
                     index = offset + local
                     sublayer = 2 * local
-                    read_structure = (
-                        (
-                            segment_key,
-                            2 * pass_index * size + sublayer,
-                            pass_index,
-                            len(deltas),
-                        )
-                        if loopres
-                        else None
-                    )
                     message = (segment_key, sublayer) if gated and previous else None
                     args = (
                         index,
-                        2 * depth_start + sublayer,
                         pass_index,
                         residual,
                         sources,
@@ -449,7 +311,6 @@ class PonderaModel(nn.Module):
                         next(incoming),
                         navigation_reads,
                         host_tokens,
-                        read_structure,
                         message,
                     )
                     if recompute:
@@ -482,9 +343,6 @@ class PonderaModel(nn.Module):
                             pass_group_start = residual
                         if group is not None:
                             group_start = residual
-                # Shared depth reads export a trailing delta without closing the outer group.
-                if export and pass_group_start is not residual:
-                    deltas.append(summarize(residual - pass_group_start))
                 if observe:
                     self.internals.rms(
                         f"residual/seg{segment}/pass{pass_index + 1}/exit",
@@ -498,32 +356,17 @@ class PonderaModel(nn.Module):
                         )
                 if has_next_pass:
                     previous = tuple(deltas)
-            if loopres:
-                entry_sources = entry[2]
-                exit_bias = self.loop_static_keys[segment_key].bias_for_exit(
-                    self.loop_exit_struct_queries[segment_key],
-                    count - 1,
-                    has_previous=bool(previous),
-                )
-                residual = self.loop_exit_reads[segment_key](
-                    None, (*entry_sources, *deltas, *previous), bias=exit_bias
-                )
-                # Re-anchor on the exit read's value: the coda resumes
-                # residual-preserving reads from this fresh base, outside the loop.
-                group_start = residual
-                sources = (summarize(residual),)
-            elif gated and previous:
+            if gated and previous:
                 merged = self.loop_exit_messages[segment_key](residual, previous)
                 if self.depth_reads:
                     sources = (*sources, summarize(merged - residual))
                 residual = group_start = merged
             offset += size
-            logical_offset += size * self.trained_repetitions[segment]
 
         if self.internals is not None:
             self.internals.pass_index = 1
         partial_start = group_start if group_start is not residual else None
-        x = self._read(len(self.depth_reads), residual, sources, partial_start, ())
+        x = self._read(len(self.depth_reads), residual, sources, partial_start)
         return self.head(self.norm(x)), tuple(outgoing)
 
     def forward(self, input_ids, cu_seqlens, *, navigation_reads=None):
