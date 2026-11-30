@@ -309,7 +309,8 @@ checkpoint_keep_last = 2
             self.assertEqual(states[init_seed]["train_config"]["init_seed"], init_seed)
 
         self.assertEqual(
-            states[None]["document_indices"], states[0]["document_indices"]
+            states[None]["document_indices_sha256"],
+            states[0]["document_indices_sha256"],
         )
         name = "token_embedding.weight"
         reference = states[None]["model_state_dict"][name]
@@ -329,6 +330,12 @@ checkpoint_keep_last = 2
         self.assertEqual(partial_result.returncode, 0, partial_result.stderr)
         expected = torch.load(full / "checkpoint.pth", weights_only=True)
         actual = torch.load(partial / "checkpoint.pth", weights_only=True)
+        self.assertEqual(actual["format_version"], 4)
+        self.assertNotIn("document_indices", actual)
+        self.assertEqual(len(actual["document_indices_sha256"]), 64)
+        self.assertEqual(
+            actual["document_indices_sha256"], expected["document_indices_sha256"]
+        )
         self.assertEqual(actual["arch"], "pondera")
         settings = tomllib.loads(recipe.read_text())["model"]
         settings["vocab_size"] = self.model_config["vocab_size"]
@@ -376,6 +383,39 @@ checkpoint_keep_last = 2
         )
         result = self.run_training_command(recipe, partial, partial / "checkpoint.pth")
         self.assertNotEqual(result.returncode, 0)
+
+    def test_resume_accepts_version_three_document_selection(self):
+        packed = self.root / "packed"
+        config = self.config(2)
+        config.checkpoint_every = 1
+        reference = self.root / "reference"
+        full = train(
+            self.make_model(),
+            self.model_config,
+            packed,
+            config,
+            reference,
+            track=False,
+        )
+        state = torch.load(reference / "checkpoint-00000001.pth", weights_only=True)
+        state["format_version"] = 3
+        state.pop("document_indices_sha256")
+        state["document_indices"] = select_documents(
+            PackedDocuments(packed), seed=config.seed
+        ).tolist()
+        legacy = self.root / "legacy.pth"
+        torch.save(state, legacy)
+        resumed = train(
+            self.make_model(),
+            self.model_config,
+            packed,
+            config,
+            self.root / "resumed",
+            resume=legacy,
+            track=False,
+        )
+        self.assertEqual(resumed["history"][0]["loss"], full["history"][1]["loss"])
+        self.assertEqual(resumed["presented_documents"], full["presented_documents"])
 
     def test_checkpoint_retention_and_resume_from_an_older_update(self):
         config = self.config(5)

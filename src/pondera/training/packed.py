@@ -8,6 +8,7 @@ epoch order. Data-parallel ranks consume interleaved packs, and the DDP
 gradient average is rescaled to the global labeled-token count.
 """
 
+import hashlib
 import importlib
 import json
 import math
@@ -29,6 +30,7 @@ from pondera.chess.merge import MergeDictionary
 from pondera.data.packing import (
     PackedDocuments,
     assemble_batch,
+    max_selected_length,
     pack_batches,
     packed_batch_indices,
     select_documents,
@@ -37,6 +39,8 @@ from pondera.models import PonderaModel
 from pondera.models.internals import Internals, attach, dashboard, detach
 from pondera.training.config import DEFAULT_CONFIG_PATH, TrainConfig, load_config
 from pondera.training.muon import build_optimizers
+
+CHECKPOINT_FORMAT_VERSION = 4
 
 
 def _module(model):
@@ -240,7 +244,7 @@ def save_training_checkpoint(
     micro_step,
     update,
     presented_documents,
-    indices,
+    selection_digest,
     keep_last,
     swanlab_run_id=None,
 ):
@@ -248,7 +252,7 @@ def save_training_checkpoint(
         raise ValueError("checkpoint_keep_last must be positive")
     model = _module(model)
     payload = {
-        "format_version": 3,
+        "format_version": CHECKPOINT_FORMAT_VERSION,
         **run_config,
         "model_state_dict": model.state_dict(),
         "optimizer_state_dicts": [optimizer.state_dict() for optimizer in optimizers],
@@ -256,7 +260,7 @@ def save_training_checkpoint(
         "update": update,
         "presented_documents": presented_documents,
         "swanlab_run_id": swanlab_run_id,
-        "document_indices": indices.tolist(),
+        "document_indices_sha256": selection_digest,
     }
     snapshot = path.with_name(f"checkpoint-{update:08d}.pth")
     temporary = snapshot.with_suffix(snapshot.suffix + ".tmp")
@@ -342,11 +346,16 @@ def train(
     )
     if not len(indices):
         raise ValueError("No eligible training documents selected")
-    maximum = int(documents.lengths[indices].max())
-    if maximum > config.max_pack_tokens:
-        raise ValueError(
-            f"Selected document length {maximum} exceeds max_pack_tokens={config.max_pack_tokens}"
-        )
+    if cap > config.max_pack_tokens:
+        maximum = max_selected_length(documents.lengths, indices)
+        if maximum > config.max_pack_tokens:
+            raise ValueError(
+                f"Selected document length {maximum} exceeds max_pack_tokens={config.max_pack_tokens}"
+            )
+    # Hash ordered, little-endian int64 IDs so the saved identity is portable.
+    selection_digest = hashlib.sha256(
+        np.ascontiguousarray(indices, dtype="<i8")
+    ).hexdigest()
     run_config = {
         "arch": model.architecture,
         "model_config": model_config,
@@ -384,12 +393,22 @@ def train(
     micro_step = update = presented_documents = 0
     if resume is not None:
         state = torch.load(resume, map_location=device, weights_only=True)
-        if state["format_version"] != 3:
+        version = state["format_version"]
+        if version not in (3, CHECKPOINT_FORMAT_VERSION):
             raise ValueError("Unsupported training checkpoint format")
         for key in ("arch", "model_config", "data_identity", "tokenizer_identity"):
             if state[key] != run_config[key]:
                 raise ValueError(f"Resume {key} differs from checkpoint")
-        if state["document_indices"] != indices.tolist():
+        if version == 3:
+            saved_indices = state.pop("document_indices")
+            selection_matches = len(saved_indices) == len(indices) and all(
+                saved == current
+                for saved, current in zip(saved_indices, indices, strict=True)
+            )
+            del saved_indices
+        else:
+            selection_matches = state["document_indices_sha256"] == selection_digest
+        if not selection_matches:
             raise ValueError("Resume document selection differs from checkpoint")
         saved_config = state["train_config"]
         for key in ("seed", "max_pack_tokens", "packs_per_update"):
@@ -630,7 +649,7 @@ def train(
                     micro_step,
                     update,
                     presented_documents,
-                    indices,
+                    selection_digest,
                     keep_last=config.checkpoint_keep_last,
                     swanlab_run_id=swanlab_run_id,
                 )
@@ -643,7 +662,7 @@ def train(
                 micro_step,
                 update,
                 presented_documents,
-                indices,
+                selection_digest,
                 keep_last=config.checkpoint_keep_last,
                 swanlab_run_id=swanlab_run_id,
             )

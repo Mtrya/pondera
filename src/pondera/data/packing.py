@@ -12,6 +12,8 @@ a selected document exceeding the microbatch budget is an error.
 """
 
 import random
+from array import array
+from itertools import chain
 from pathlib import Path
 
 import numpy as np
@@ -22,20 +24,29 @@ PACKED_FORMAT_VERSION = 3
 IGNORE_INDEX = -100
 SPLIT_CODES = {"train": 0, "val": 1}
 PRESENTATION_CODES = {"zero": 0, "full": 1, "random": 2}
+_INDEX_CHUNK_SIZE = 1 << 16
+
+
+def _shuffled_positions(count, seed):
+    # Keep the existing Fisher–Yates order with a compact, indexable buffer.
+    order = array("I" if count <= 1 << 32 else "Q", range(count))
+    random.Random(seed).shuffle(order)
+    return np.asarray(order)
 
 
 def epoch_order(count, seed, epoch):
     """The document shuffle of one epoch of one selection."""
-    order = list(range(count))
-    random.Random(f"{seed}:packing:epoch:{epoch}").shuffle(order)
-    return order
+    return _shuffled_positions(count, f"{seed}:packing:epoch:{epoch}")
 
 
 def pack_batches(lengths, documents_in_order, budget):
     """Greedily pack every document in order; never skip or truncate one."""
+    return list(_iter_packs(lengths, documents_in_order, budget))
+
+
+def _iter_packs(lengths, documents_in_order, budget):
     if budget < 1:
         raise ValueError("token budget must be positive")
-    batches = []
     batch, fill = [], 0
     for document in documents_in_order:
         length = int(lengths[document])
@@ -44,13 +55,12 @@ def pack_batches(lengths, documents_in_order, budget):
                 f"Document {document} has {length} tokens, exceeding microbatch budget {budget}"
             )
         if fill and fill + length > budget:
-            batches.append(batch)
+            yield batch
             batch, fill = [], 0
         batch.append(document)
         fill += length
     if batch:
-        batches.append(batch)
-    return batches
+        yield batch
 
 
 class PackedDocuments:
@@ -92,9 +102,19 @@ def select_documents(
     indices = np.flatnonzero(
         (documents.split == SPLIT_CODES[split]) & (documents.lengths <= cap)
     )
-    order = list(range(len(indices)))
-    random.Random(f"{seed}:packing:subsets").shuffle(order)
+    order = _shuffled_positions(len(indices), f"{seed}:packing:subsets")
     return indices[order[:count]]
+
+
+def max_selected_length(lengths, indices):
+    """Find the longest selected document with bounded indexing scratch space."""
+    return max(
+        (
+            int(lengths[indices[start : start + _INDEX_CHUNK_SIZE]].max())
+            for start in range(0, len(indices), _INDEX_CHUNK_SIZE)
+        ),
+        default=0,
+    )
 
 
 def assemble_batch(documents, batch, epoch=None):
@@ -139,7 +159,7 @@ def packed_batch_indices(
         raise ValueError("No eligible documents selected")
     if presentations is not None and presentations <= 0:
         raise ValueError("presentations must be positive")
-    maximum = int(documents.lengths[indices].max())
+    maximum = max_selected_length(documents.lengths, indices)
     if maximum > budget:
         raise ValueError(
             f"Selected document length {maximum} exceeds microbatch budget {budget}"
@@ -158,9 +178,14 @@ def packed_batch_indices(
             else min(len(indices), position + target - consumed)
         )
         order = epoch_order(len(indices), seed, epoch)[position:end]
-        for batch in pack_batches(documents.lengths, indices[order], budget):
+        ordered_documents = chain.from_iterable(
+            indices[order[start : start + _INDEX_CHUNK_SIZE]]
+            for start in range(0, len(order), _INDEX_CHUNK_SIZE)
+        )
+        for batch in _iter_packs(documents.lengths, ordered_documents, budget):
             consumed += len(batch)
             yield batch, epoch
+        del order
 
 
 def packed_batches(
