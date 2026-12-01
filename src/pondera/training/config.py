@@ -26,6 +26,9 @@ class TrainConfig:
     max_document_tokens: int | None = None
     updates: int | None = None
     val_every: int = 10
+    probe_think_every: int = 500
+    probe_think_puzzles: int = 64
+    probe_reasoning_tokens: int = 2048
     checkpoint_every: int = 50
     checkpoint_keep_last: int = 3
     seed: int = 640
@@ -59,6 +62,9 @@ class TrainConfig:
             "max_document_tokens",
             "updates",
             "val_every",
+            "probe_think_every",
+            "probe_think_puzzles",
+            "probe_reasoning_tokens",
             "checkpoint_every",
             "checkpoint_keep_last",
             "seed",
@@ -71,7 +77,15 @@ class TrainConfig:
                     name,
                     value,
                     0
-                    if name in {"val_every", "checkpoint_every", "seed", "init_seed"}
+                    if name
+                    in {
+                        "val_every",
+                        "probe_think_every",
+                        "probe_reasoning_tokens",
+                        "checkpoint_every",
+                        "seed",
+                        "init_seed",
+                    }
                     else 1,
                 )
         for name in ("muon_lr", "adamw_lr", "adamw_weight_decay", "presentations"):

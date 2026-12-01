@@ -63,5 +63,9 @@ presentations = 1.0
 # If set, updates replaces presentations as the stopping condition.
 # updates = 1000
 val_every = 10
+# Low-frequency autonomous-thinking puzzle probe (active with --probe-puzzles).
+probe_think_every = 500
+probe_think_puzzles = 64
+probe_reasoning_tokens = 2048
 checkpoint_every = 50
 checkpoint_keep_last = 3

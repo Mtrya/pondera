@@ -40,7 +40,23 @@ def main():
         type=Path,
         help="Curated release with stored trace atoms",
     )
-    for command in (prepare, curate, encode):
+    probe = commands.add_parser(
+        "probe-puzzles",
+        help="Export a stratified probe JSONL from the held-out puzzle tail",
+    )
+    probe.add_argument(
+        "--input", type=Path, help="Local puzzle Parquet file or directory"
+    )
+    probe.add_argument("--cache", type=Path)
+    probe.add_argument("--offline", action="store_true")
+    probe.add_argument(
+        "--exclude-pool",
+        type=Path,
+        help="Prepared root pool directory or Parquet/JSONL whose positions are excluded",
+    )
+    probe.add_argument("--count", type=int, default=1024)
+    probe.add_argument("--seed", type=int)
+    for command in (prepare, curate, encode, probe):
         command.add_argument("--config", default=DEFAULT_CONFIG_PATH, type=Path)
         if command is not prepare:
             command.add_argument("--output", required=True, type=Path)
@@ -82,7 +98,7 @@ def main():
             result = run_pipeline(config, args.input, args.output, engine=args.engine)
         finally:
             signal.signal(signal.SIGTERM, previous_handler)
-    else:
+    elif args.command == "encode":
         from pondera.data.tokenize import merge_and_encode
 
         result = merge_and_encode(
@@ -90,6 +106,29 @@ def main():
             args.output,
             config.merge,
             max_document_tokens=config.max_document_tokens,
+        )
+    else:
+        from pondera.data.roots.puzzles import export_probe_puzzles, parquet_files
+
+        puzzle_sources = [
+            source for source in config.sources if source.kind == "lichess_puzzles"
+        ]
+        if len(puzzle_sources) != 1:
+            parser.error("probe-puzzles requires exactly one lichess_puzzles source")
+        source = puzzle_sources[0]
+        if args.input is None and args.cache is None:
+            parser.error("probe-puzzles requires --input or --cache")
+        files = parquet_files(
+            source, args.cache, local=args.input, offline=args.offline
+        )
+        result = export_probe_puzzles(
+            files,
+            source,
+            args.output,
+            count=args.count,
+            seed=config.seed if args.seed is None else args.seed,
+            exclude_pool=args.exclude_pool,
+            local=args.input is not None,
         )
     print(json.dumps(result, indent=2))
 

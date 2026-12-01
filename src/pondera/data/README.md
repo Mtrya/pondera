@@ -1,10 +1,10 @@
 # Offline data and trace pipeline
 
-This layer prepares teacher traces and reads them for training. It does not import training, inference, or evaluation code. `python -m pondera.data` exposes `prepare`, `curate`, and `encode`, all controlled by `configs/data.toml`. Paths are command arguments.
+This layer prepares teacher traces and reads them for training. It does not import training, inference, or evaluation code. `python -m pondera.data` exposes `prepare`, `curate`, `encode`, and `probe-puzzles`, all controlled by `configs/data.toml`. Paths are command arguments.
 
 | File | Responsibility |
 |---|---|
-| `__main__.py` | Three commands: prepare configured sources, curate prepared roots, and fit a vocabulary plus encode directly to training memory maps. |
+| `__main__.py` | Four commands: prepare configured sources, curate prepared roots, fit a vocabulary plus encode directly to training memory maps, and export held-out probe puzzles from the configured puzzle tail. |
 | `config.py` | Shared TOML parsing, typed settings, and the sampling recipe contract; no runtime paths. |
 | `roots/` | Source acquisition and root preparation: PGN replay with game history, Lichess puzzle setup moves, shared deduplication/splits/sampling, and self-contained provenance. See [roots/README.md](roots/README.md). |
 | `trace.py` | Trace grammar and visit state machine; sidecar parsing and validation; translation of one completed search into trace rows; independent token replay. |

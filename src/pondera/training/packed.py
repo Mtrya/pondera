@@ -27,6 +27,7 @@ import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel
 
 from pondera.chess.merge import MergeDictionary
+from pondera.chess.vocabulary import END, FINAL
 from pondera.data.packing import (
     PackedDocuments,
     assemble_batch,
@@ -39,6 +40,7 @@ from pondera.models import PonderaModel
 from pondera.models.internals import Internals, attach, dashboard, detach
 from pondera.training.config import DEFAULT_CONFIG_PATH, TrainConfig, load_config
 from pondera.training.muon import build_optimizers
+from pondera.training.probe import PuzzleProbe
 
 CHECKPOINT_FORMAT_VERSION = 4
 
@@ -135,13 +137,34 @@ def _loss(model, batch):
     return loss, labeled
 
 
-def _validation_loss_sum(model, moved, boundaries):
+def _final_positions(host_ids, boundaries):
+    """Locate each document's FINAL decision position and post-decision suffix."""
+    decision_positions = []
+    suffix_positions = []
+    for start, stop in zip(boundaries[:-1].tolist(), boundaries[1:].tolist()):
+        document = host_ids[start:stop]
+        finals = np.flatnonzero(document == FINAL)
+        if not len(finals):
+            continue
+        final_index = int(finals[-1])
+        if final_index + 1 < len(document):
+            decision_positions.append(start + final_index)
+        ends = np.flatnonzero(document[final_index + 1 :] == END)
+        suffix_stop = (
+            final_index + 1 + int(ends[0]) - 1 if len(ends) else len(document) - 1
+        )
+        if suffix_stop > final_index + 1:
+            suffix_positions.extend(range(start + final_index + 1, start + suffix_stop))
+    return decision_positions, suffix_positions
+
+
+def _validation_token_losses(model, moved):
     logits = _forward(model, moved).float()
-    token_losses = F.cross_entropy(
-        logits, moved["labels"], ignore_index=-100, reduction="none"
-    )
-    return np.add.reduceat(
-        token_losses.cpu().numpy().astype(np.float64), boundaries[:-1]
+    return (
+        F.cross_entropy(logits, moved["labels"], ignore_index=-100, reduction="none")
+        .cpu()
+        .numpy()
+        .astype(np.float64)
     )
 
 
@@ -157,12 +180,17 @@ def validation_loss(
     *,
     collect_internals=False,
     document_losses=None,
+    final_metrics=None,
 ):
     model = _module(model)
     batches = pack_batches(documents.lengths, indices, budget)
     internals = Internals() if collect_internals and rank == 0 and batches else None
     total_loss = 0.0
     total_labeled = 0
+    decision_loss_sum = 0.0
+    decision_count = 0
+    suffix_loss_sum = 0.0
+    suffix_count = 0
     report = {}
     if document_losses is not None:
         positions = {int(document): i for i, document in enumerate(indices)}
@@ -177,16 +205,25 @@ def validation_loss(
             if probe:
                 attach(model, internals)
             try:
-                if document_losses is None:
-                    loss, labeled = _loss(model, moved)
-                    total_loss += float(loss) * labeled
-                    total_labeled += labeled
-                else:
-                    losses = _validation_loss_sum(model, moved, packed["cu_seqlens"])
-                    sums[[positions[int(index)] for index in batch]] = losses
+                token_losses = _validation_token_losses(model, moved)
             finally:
                 if probe:
                     detach(model)
+            if document_losses is None:
+                total_loss += float(token_losses.sum())
+                total_labeled += moved["labeled_tokens"]
+            else:
+                losses = np.add.reduceat(token_losses, packed["cu_seqlens"][:-1])
+                sums[[positions[int(index)] for index in batch]] = losses
+            decision_positions, suffix_positions = _final_positions(
+                packed["input_ids"], packed["cu_seqlens"]
+            )
+            if decision_positions:
+                decision_loss_sum += float(token_losses[decision_positions].sum())
+                decision_count += len(decision_positions)
+            if suffix_positions:
+                suffix_loss_sum += float(token_losses[suffix_positions].sum())
+                suffix_count += len(suffix_positions)
             if probe:
                 report = {
                     "documents": [int(index) for index in batch],
@@ -209,6 +246,24 @@ def validation_loss(
                         "nll_sum": float(loss),
                     }
                     for index, loss in zip(indices, sums, strict=True)
+                )
+        if final_metrics is not None:
+            final_totals = _reduce(
+                [
+                    float(decision_loss_sum),
+                    float(decision_count),
+                    float(suffix_loss_sum),
+                    float(suffix_count),
+                ],
+                device,
+            )
+            if final_totals[1] > 0:
+                final_metrics["val_final_decision_nll"] = (
+                    final_totals[0] / final_totals[1]
+                )
+            if final_totals[3] > 0:
+                final_metrics["val_final_suffix_nll"] = (
+                    final_totals[2] / final_totals[3]
                 )
     finally:
         model.train(was_training)
@@ -311,6 +366,7 @@ def train(
     stop_after_update=None,
     validation_internals=False,
     validation_document_steps=(),
+    probe_puzzles=None,
 ):
     config.validate()
     if stop_after_update is not None and (
@@ -325,8 +381,10 @@ def train(
     if world_size > 1:
         dist.barrier()
     documents = PackedDocuments(packed_dir)
+    dictionary = MergeDictionary(documents.manifest.get("merge_entries", ()))
     if model.navigation:
-        model.bind_tokenizer(MergeDictionary(documents.manifest["merge_entries"]))
+        model.bind_tokenizer(dictionary)
+    probe = PuzzleProbe.from_file(probe_puzzles) if probe_puzzles is not None else None
     cap = (
         documents.manifest["max_document_tokens"]
         if config.max_document_tokens is None
@@ -379,6 +437,15 @@ def train(
             )
         },
     }
+    if probe is not None:
+        probe_path = Path(probe_puzzles)
+        with probe_path.open("rb") as handle:
+            probe_sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
+        run_config["probe_puzzles"] = {
+            "path": str(probe_path.resolve()),
+            "sha256": probe_sha256,
+            "count": len(probe.puzzles),
+        }
     if run_config["data_identity"]["source_dataset_id"] is None:
         raise ValueError("Packed training data needs a dataset_id from encoding")
     model.to(device)
@@ -590,17 +657,17 @@ def train(
                 "muon_lr": optimizers[0].param_groups[0]["lr"],
                 "adamw_lr": optimizers[1].param_groups[0]["lr"],
             }
+            at_boundary = (
+                presented_documents == target_documents or update == update_limit
+            )
             if update in validation_document_steps or (
                 len(validation_indices)
                 and config.val_every
-                and (
-                    update % config.val_every == 0
-                    or presented_documents == target_documents
-                    or update == stop_after_update
-                )
+                and (update % config.val_every == 0 or at_boundary)
             ):
                 validation_started = time.monotonic()
                 document_losses = [] if update in validation_document_steps else None
+                final_metrics = {}
                 (
                     record["val_loss"],
                     record["val_labeled_tokens"],
@@ -615,7 +682,9 @@ def train(
                     world_size,
                     collect_internals=validation_internals,
                     document_losses=document_losses,
+                    final_metrics=final_metrics,
                 )
+                record.update(final_metrics)
                 if internals:
                     record["internals"] = internals
                 if rank == 0 and document_losses is not None:
@@ -626,6 +695,39 @@ def train(
                         run_config["data_identity"]["source_dataset_id"],
                     )
                 record["validation_seconds"] = time.monotonic() - validation_started
+            if probe is not None:
+                run_zero_probe = bool(config.val_every) and (
+                    update % config.val_every == 0 or at_boundary
+                )
+                run_think_probe = bool(config.probe_think_every) and (
+                    update % config.probe_think_every == 0 or at_boundary
+                )
+                if run_zero_probe or run_think_probe:
+                    zero_metrics, subset_first, subset_whole = probe.evaluate_zero(
+                        _module(model),
+                        device,
+                        validation_budget,
+                        rank,
+                        world_size,
+                        dictionary=dictionary,
+                        subset_size=config.probe_think_puzzles,
+                    )
+                    probe_record = dict(zero_metrics)
+                    if run_think_probe:
+                        probe_record.update(
+                            probe.evaluate_thinking(
+                                _module(model),
+                                dictionary,
+                                device,
+                                rank,
+                                world_size,
+                                subset_size=config.probe_think_puzzles,
+                                reasoning_tokens=config.probe_reasoning_tokens,
+                                zero_subset_first_acc=subset_first,
+                                zero_subset_whole_acc=subset_whole,
+                            )
+                        )
+                    record["probe"] = probe_record
             history.append(record)
             if tracker is not None:
                 values = {
@@ -638,6 +740,29 @@ def train(
                 }
                 if "val_loss" in record:
                     values["development/full_document_nll"] = record["val_loss"]
+                if "val_final_decision_nll" in record:
+                    values["development/final_decision_nll"] = record[
+                        "val_final_decision_nll"
+                    ]
+                if "val_final_suffix_nll" in record:
+                    values["development/final_suffix_nll"] = record[
+                        "val_final_suffix_nll"
+                    ]
+                if "probe" in record:
+                    for key, value in record["probe"].items():
+                        if (
+                            key
+                            not in {
+                                "zero_puzzles",
+                                "zero_turns",
+                                "think_puzzles",
+                                "think_turns",
+                                "zero_seconds",
+                                "think_seconds",
+                            }
+                            and value is not None
+                        ):
+                            values[f"probe/{key}"] = value
                 if "internals" in record:
                     values.update(dashboard(record["internals"]))
                 tracker.log(values, step=update)
@@ -702,6 +827,7 @@ def main():
     parser.add_argument("--stop-after-update", type=int)
     parser.add_argument("--validation-internals", action="store_true")
     parser.add_argument("--validation-document-steps", nargs="+", type=int, default=())
+    parser.add_argument("--probe-puzzles", type=Path)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--track", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--track-project", default="pondera-model-arch")
@@ -732,6 +858,7 @@ def main():
         stop_after_update=args.stop_after_update,
         validation_internals=args.validation_internals,
         validation_document_steps=args.validation_document_steps,
+        probe_puzzles=args.probe_puzzles,
     )
     if result["rank"] == 0:
         print(

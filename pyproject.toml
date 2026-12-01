@@ -53,10 +53,10 @@ source_modules = ["pondera.models"]
 forbidden_modules = ["pondera.data", "pondera.training", "pondera.inference", "pondera.evaluation"]
 
 [[tool.importlinter.contracts]]
-name = "Training is separate from inference and evaluation"
+name = "Training is separate from evaluation"
 type = "forbidden"
 source_modules = ["pondera.training"]
-forbidden_modules = ["pondera.inference", "pondera.evaluation"]
+forbidden_modules = ["pondera.evaluation"]
 
 [[tool.importlinter.contracts]]
 name = "Inference does not import training or evaluation"
