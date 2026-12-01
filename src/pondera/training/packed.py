@@ -548,6 +548,11 @@ def train(
                     loss, _ = _loss(model, moved)
                     (loss * (weight * world_size / total_labeled)).backward()
                 update_loss += loss.detach() * weight
+            grad_norm = torch.nn.utils.get_total_norm(
+                parameter.grad
+                for parameter in model.parameters()
+                if parameter.grad is not None
+            )
             # Use the budget fraction completed by this update, including a short final batch.
             progress = (
                 (update + 1) / config.updates
@@ -573,6 +578,7 @@ def train(
                 "update": update,
                 "micro_step": micro_step,
                 "loss": update_loss,
+                "grad_norm": float(grad_norm),
                 "tokens": total_tokens,
                 "labeled_tokens": total_labeled,
                 "presentations": presented_documents / len(indices),
@@ -624,6 +630,7 @@ def train(
             if tracker is not None:
                 values = {
                     "training/nll": record["loss"],
+                    "training/grad_norm": record["grad_norm"],
                     "training/batch_tokens": record["tokens"],
                     "training/tokens_per_second": record["tokens_per_second"],
                     "training/muon_lr": record["muon_lr"],

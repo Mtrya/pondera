@@ -35,6 +35,8 @@ Training reads `[model]` and `[training]` from `configs/train.toml` through `tra
 
 `max_presented_documents`, also exposed as `--max-presented-documents`, adds an absolute document-presentation ceiling independent of the optimization schedule. Training stops when either its recipe target or this ceiling is reached. Short final batches preserve whole documents. `progress.json` atomically reserves each upcoming global update's cumulative document count before model computation, allowing external orchestration to account conservatively for interrupted work. Each update's record — per-update tokens, cumulative documents, elapsed training time, and validation duration — streams to standard output as one JSON line, and the SwanLab panel carries the training, development, and internal series.
 
+Each update reports the global L2 norm of the token-weighted gradient after accumulation and distributed reduction, before either optimizer steps. The field is `grad_norm` in the JSON record and `training/grad_norm` in SwanLab.
+
 Training groups whole documents into packs of up to `[training].max_pack_tokens` tokens. `[training].packs_per_update` sets the global number of packs in each optimizer update. An update can use fewer packs at a document stopping limit. Ranks share the same seeded order of document IDs, use compact index arrays, and form packs as they advance through that order. Each rank reads only its assigned tokens and reduces gradients once per optimizer update. The gradient is weighted by the actual number of labeled tokens across ranks.
 
 Training prepares sequence boundaries once per forward. Softmax attention also computes the maximum document length. Each mixer shares its prepared metadata across layers and passes.

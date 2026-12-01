@@ -778,13 +778,14 @@ checkpoint_keep_last = 2
             block_attn_res=True,
             segments=[{"blocks": ["softmax"], "repeat": 2}],
         )
+        model = PonderaModel(**model_config)
         previous_mode = os.environ.get("SWANLAB_MODE")
         os.environ["SWANLAB_MODE"] = "offline"
         output = self.root / "tracked"
         try:
             swanlab.merge_callbacks([Recorder()])
-            train(
-                PonderaModel(**model_config),
+            result = train(
+                model,
                 model_config,
                 self.root / "packed",
                 config,
@@ -798,6 +799,17 @@ checkpoint_keep_last = 2
             else:
                 os.environ["SWANLAB_MODE"] = previous_mode
         self.assertEqual(sorted(events), [1, 2])
+        for record in result["history"]:
+            self.assertEqual(
+                events[record["update"]]["training/grad_norm"], record["grad_norm"]
+            )
+        gradients = np.concatenate(
+            [p.grad.numpy().ravel() for p in model.parameters() if p.grad is not None],
+            dtype=np.float64,
+        )
+        np.testing.assert_allclose(
+            result["history"][-1]["grad_norm"], np.linalg.norm(gradients), rtol=1e-6
+        )
         # Every update is telemetered; validation enriches the validating step
         # with the development and internal series, and every value is finite.
         sections = [
@@ -1270,12 +1282,12 @@ checkpoint_keep_last = 2
             "muon_lr",
             "adamw_lr",
         )
-        loss_fields = ("loss", "val_loss")
+        approximate_fields = ("loss", "val_loss", "grad_norm")
         for observed, wanted in zip(rows, reference["history"], strict=True):
             for field in exact_fields:
                 self.assertEqual(observed[field], wanted[field])
             # BF16 orthogonalization can amplify FP32 reduction-order rounding.
-            for field in loss_fields:
+            for field in approximate_fields:
                 self.assertAlmostEqual(observed[field], wanted[field], delta=2e-4)
 
         # The first-step moments capture the weighted gradient before
@@ -1300,7 +1312,7 @@ checkpoint_keep_last = 2
         resumed = output / "resumed"
         resumed_rows = json.loads((resumed / "result.json").read_text())
         self.assertEqual(len(resumed_rows), 1)
-        for field in (*exact_fields, *loss_fields):
+        for field in (*exact_fields, *approximate_fields):
             self.assertEqual(resumed_rows[0][field], rows[-1][field])
         resumed_state = torch.load(resumed / "checkpoint.pth", weights_only=True)
         distributed_state = torch.load(
