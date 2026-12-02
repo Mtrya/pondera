@@ -2,20 +2,16 @@ import json
 import unittest
 from pathlib import Path
 
-from trace_fixtures import tie_sidecar_lines
+from trace_fixtures import engine_order_sidecar_lines
 
 from pondera.chess import _rules as rules
 from pondera.chess.codec import mate_token, value_bin
-from pondera.chess.symmetry import reflect_uci
 from pondera.chess.tracker import PathTracker
 from pondera.chess.vocabulary import (
-    DEPTH,
     END,
     FINAL,
     MATE_LOSS,
     MATE_WIN,
-    MOVE,
-    UCI_MOVE_TO_IDX,
     VALUE,
 )
 from pondera.data.config import load_config
@@ -100,7 +96,7 @@ class MateConversionTests(unittest.TestCase):
 
 
 class SynthesisTests(unittest.TestCase):
-    def test_assigned_presentation_preserves_the_row_and_full_search_statistics(self):
+    def test_assigned_presentation_preserves_the_row(self):
         sidecar, root, reference = synthesize_case(
             "middlegame_black_w3", teacher_width=3
         )
@@ -110,7 +106,6 @@ class SynthesisTests(unittest.TestCase):
             )
             self.assertEqual(set(assigned.rows), {presentation})
             self.assertEqual(assigned.rows[presentation], reference.rows[presentation])
-            self.assertEqual(assigned.stats, reference.stats)
 
     def test_human_suffix_preserves_san_mate_and_draw_claim(self):
         # Frozen HF transcription examples: absolute SAN, binned values and mate moves.
@@ -154,14 +149,8 @@ class SynthesisTests(unittest.TestCase):
                         teacher_width=1,
                     )
                     self.assertEqual(tuple(program.tokens), row.tokens)
-                    self.assertEqual(tuple(program.roles), row.roles)
                     final = next(
                         step for step in program.steps if step.operation == "final"
-                    )
-                    self.assertEqual(row.thinking_tokens, final.start)
-                    self.assertEqual(
-                        row.rounds,
-                        sum(1 for token in row.tokens[: final.start] if token == DEPTH),
                     )
                     suffixes.add(row.tokens[final.start :])
                     self.assertEqual(
@@ -169,16 +158,15 @@ class SynthesisTests(unittest.TestCase):
                     )
                 self.assertEqual(len(suffixes), 1)
                 full = synthesized.rows["full"]
+                full_start = full.tokens.index(FINAL)
                 self.assertEqual(
-                    synthesized.rows["zero"].tokens, full.tokens[full.thinking_tokens :]
+                    synthesized.rows["zero"].tokens, full.tokens[full_start:]
                 )
-                self.assertEqual(synthesized.rows["zero"].thinking_tokens, 0)
-                self.assertEqual(synthesized.rows["zero"].boundaries, ())
                 random = synthesized.rows["random"]
-                self.assertLessEqual(random.thinking_tokens, full.thinking_tokens)
+                random_start = random.tokens.index(FINAL)
+                self.assertLessEqual(random_start, full_start)
                 self.assertEqual(
-                    random.tokens[: random.thinking_tokens],
-                    full.tokens[: random.thinking_tokens],
+                    random.tokens[:random_start], full.tokens[:random_start]
                 )
 
     def test_every_refutation_maps_to_a_null_window_fail_low(self):
@@ -279,27 +267,31 @@ class SynthesisTests(unittest.TestCase):
                         expected = VALUE + value_bin(scalar)
                     self.assertEqual(token, expected)
 
-    def test_champions_and_final_suffix_follow_the_accepted_rounds(self):
+    def test_final_suffix_follows_the_deepest_accepted_round(self):
+        # The fixture WDL scalars 0.096, -1, -0.002, 0.999, and 0 fall in these bins.
+        expected_bins = {
+            "start_d4": 13,
+            "middlegame_black_d4": 0,
+            "claim_draw_d4": 9,
+            "capture_d4": 18,
+            "rule_draw_d4": 10,
+        }
         for name in CASES:
             with self.subTest(case=name):
                 sidecar, root, synthesized = synthesize_case(name)
-                self.assertEqual(
-                    [audit.move for audit in synthesized.round_audits],
-                    [event["rank"][0]["move"] for event in sidecar.round_ends],
-                )
                 full = synthesized.rows["full"]
                 deepest = sidecar.round_ends[-1]["rank"][0]
-                if full.claim_draw:
-                    self.assertEqual(full.final_move, "<claim_draw>")
+                if full.final_move == "<claim_draw>":
                     self.assertLessEqual(deepest["raw"], DRAW_CLAIM_BOUND)
                 else:
                     self.assertEqual(full.final_move, deepest["move"])
-                final_start = full.thinking_tokens
+                final_start = full.tokens.index(FINAL)
                 self.assertEqual(full.tokens[final_start], FINAL)
                 self.assertEqual(full.tokens[-1], END)
                 if deepest.get("wdl") is None:
                     self.assertEqual(
-                        full.final_value_bin, 19 if deepest["raw"] > 0 else 0
+                        (full.tokens[full.tokens.index(FINAL) + 2] - VALUE),
+                        19 if deepest["raw"] > 0 else 0,
                     )
                     self.assertEqual(
                         full.mate_distance,
@@ -307,8 +299,8 @@ class SynthesisTests(unittest.TestCase):
                     )
                 else:
                     self.assertEqual(
-                        full.final_value_bin,
-                        value_bin((deepest["wdl"][0] - deepest["wdl"][2]) / 1000),
+                        (full.tokens[full.tokens.index(FINAL) + 2] - VALUE),
+                        expected_bins[name],
                     )
                     self.assertIsNone(full.mate_distance)
 
@@ -341,24 +333,21 @@ class SynthesisTests(unittest.TestCase):
         self.assertEqual(len(sidecar.round_ends), 4)
         self.assertEqual({end["rank"][0]["raw"] for end in sidecar.round_ends}, {31999})
         full = synthesized.rows["full"]
-        move = MOVE + UCI_MOVE_TO_IDX["e1e8"]
-        for round_number in range(1, 5):
-            values = [b.value for b in full.boundaries if b.basis == round_number]
-            self.assertIn(MATE_WIN, values)
-            self.assertEqual(values[-1], MATE_WIN + 1)
-            self.assertEqual(
-                [b.best for b in full.boundaries if b.basis == round_number][-1],
-                move,
-            )
+        program = replay(full.tokens, root["fen"], root["repetition"], teacher_width=1)
+        root_evaluations = [
+            full.tokens[step.start]
+            for step in program.steps
+            if step.operation == "evaluate" and not step.path
+        ]
+        self.assertEqual(root_evaluations, [MATE_WIN + 1] * 4)
 
     def test_claimable_root_with_a_nonpositive_value_claims_a_draw(self):
         sidecar, root, synthesized = synthesize_case("claim_draw_d4")
         self.assertEqual(root["repetition"], 3)
         self.assertEqual(sidecar.round_ends[-1]["rank"][0]["raw"], -18)
         full = synthesized.rows["full"]
-        self.assertTrue(full.claim_draw)
         self.assertEqual(full.final_move, "<claim_draw>")
-        final_start = full.thinking_tokens
+        final_start = full.tokens.index(FINAL)
         program = replay(full.tokens, root["fen"], root["repetition"], teacher_width=1)
         final = next(step for step in program.steps if step.operation == "final")
         self.assertEqual(final.uci, "<claim_draw>")
@@ -366,28 +355,19 @@ class SynthesisTests(unittest.TestCase):
             [step.operation for step in program.steps if step.start >= final_start],
             ["final", "final_evaluate", "end"],
         )
-        self.assertEqual(
-            full.final_value_bin,
-            value_bin(
-                (
-                    sidecar.round_ends[-1]["rank"][0]["wdl"][0]
-                    - sidecar.round_ends[-1]["rank"][0]["wdl"][2]
-                )
-                / 1000
-            ),
-        )
+        # WDL [2, 994, 4] gives -0.002, in bin 9 (-0.0065, -0.0005].
+        self.assertEqual(full.tokens[final_start + 2], VALUE + 9)
         self.assertIsNone(full.mate_distance)
 
     def test_claim_gate_treats_the_draw_score_jitter_as_a_draw(self):
         sidecar, root, unmodified = synthesize_case("rule_draw_d4")
         self.assertEqual(sidecar.round_ends[-1]["rank"][0]["raw"], 1)
         # As recorded (repetition 1, halfmove 99) the root is not claimable.
-        self.assertFalse(unmodified.rows["full"].claim_draw)
+        self.assertNotEqual(unmodified.rows["full"].final_move, "<claim_draw>")
         root["repetition"] = 3
         config = load_config()
         claimed = synthesize_root(sidecar, root, config, seed=640)
         full = claimed.rows["full"]
-        self.assertTrue(full.claim_draw)
         self.assertEqual(full.final_move, "<claim_draw>")
         replay(full.tokens, root["fen"], root["repetition"], teacher_width=1)
 
@@ -402,11 +382,18 @@ class SynthesisTests(unittest.TestCase):
                     root["repetition"],
                     teacher_width=sidecar.width,
                 )
-                for audit, end in zip(synthesized.round_audits, sidecar.round_ends):
-                    written = {candidate.move for candidate in audit.candidates}
-                    for entry in end["rank"]:
-                        self.assertIn(entry["move"], written)
-                    self.assertGreaterEqual(len(written), sidecar.width)
+                written = {}
+                round_number = 0
+                for step in program.steps:
+                    if step.operation == "depth":
+                        round_number += 1
+                    if step.operation == "evaluate" and len(step.path) == 1:
+                        written.setdefault(round_number, set()).add(step.path[0])
+                for end in sidecar.round_ends:
+                    self.assertTrue(
+                        {entry["move"] for entry in end["rank"]}
+                        <= written[end["round"]]
+                    )
                 deepest = sidecar.round_ends[-1]["rank"][0]
                 self.assertEqual(full.final_move, deepest["move"])
                 self.assertEqual(program.final_move, deepest["move"])
@@ -430,39 +417,33 @@ class SynthesisTests(unittest.TestCase):
             )
         for end in sidecar.round_ends:
             self.assertEqual(len(end["rank"]), sidecar.width)
-        self.assertEqual(
-            [audit.move for audit in synthesized.round_audits],
-            [end["rank"][0]["move"] for end in sidecar.round_ends],
-        )
 
-    def test_wide_tie_defers_to_the_engine_rank(self):
+    def test_wide_round_evaluation_follows_engine_order(self):
         directory = FIXTURES / "middlegame_black_w3"
-        lines = tie_sidecar_lines(
-            "middlegame_black_w3",
+        lines = engine_order_sidecar_lines(
             (directory / "sidecar.jsonl").read_text(encoding="utf-8").splitlines(),
         )
         sidecar = parse_sidecar(lines, teacher_width=3)
         root = json.loads((directory / "root.json").read_text(encoding="utf-8"))
         config = load_config()
         synthesized = synthesize_root(sidecar, root, config, seed=640)
-        first = synthesized.round_audits[0]
-        self.assertEqual(first.move, "c5f2")
-        written = {candidate.move: candidate.raw for candidate in first.candidates}
-        self.assertEqual(written["c5f2"], written["f6e4"])
-        replay(
-            synthesized.rows["full"].tokens,
-            root["fen"],
-            root["repetition"],
-            teacher_width=3,
-        )
-        # The round's label follows rank[0], but the visible state keeps the
-        # first-written tied maximum: the root evaluation must not fake a
-        # champion change when the values are equal.
-        first_round = [b for b in synthesized.rows["full"].boundaries if b.basis == 1]
-        kept = MOVE + UCI_MOVE_TO_IDX[reflect_uci("f6e4")]
-        ranked = MOVE + UCI_MOVE_TO_IDX[reflect_uci("c5f2")]
-        self.assertEqual(first_round[-1].best, kept)
-        self.assertNotEqual(first_round[-1].best, ranked)
+        top = sidecar.round_ends[0]["rank"]
+        self.assertEqual([entry["move"] for entry in top[:2]], ["c5f2", "f6e4"])
+        self.assertLess(top[0]["raw"], top[1]["raw"])
+        full = synthesized.rows["full"]
+        program = replay(full.tokens, root["fen"], root["repetition"], teacher_width=3)
+        written = {
+            step.path: full.tokens[step.start]
+            for index, step in enumerate(program.steps)
+            if step.operation == "evaluate"
+            and len(step.path) <= 1
+            and round_of(program.steps, index) == 1
+        }
+        # The first two ranked values are -1 (bin 0) and -0.9 (bin 3).
+        self.assertEqual(written[("c5f2",)], VALUE)
+        self.assertEqual(written[("f6e4",)], VALUE + 3)
+        self.assertEqual(written[()], written[("c5f2",)])
+        self.assertEqual(program.final_move, sidecar.round_ends[-1]["rank"][0]["move"])
 
     def test_wide_teacher_mate_suffix_matches_the_deepest_rank(self):
         sidecar, root, synthesized = synthesize_case("mate_in_1_w3", teacher_width=3)
@@ -471,7 +452,10 @@ class SynthesisTests(unittest.TestCase):
         self.assertEqual(
             full.mate_distance, mate_distance_moves(deepest["raw"], 32000, 246)
         )
-        self.assertEqual(full.final_value_bin, 19 if deepest["raw"] > 0 else 0)
+        self.assertEqual(
+            (full.tokens[full.tokens.index(FINAL) + 2] - VALUE),
+            19 if deepest["raw"] > 0 else 0,
+        )
 
     def test_schema_must_match_the_teacher_width(self):
         for name in W3_CASES:
@@ -489,34 +473,12 @@ class SynthesisTests(unittest.TestCase):
         # rank-reflected; every written move must be legal in the absolute frame.
         self.assertTrue(any(step.operation == "move" for step in program.steps))
 
-    def test_statistics_fields_are_populated(self):
-        sidecar, root, synthesized = synthesize_case("start_d4")
-        stats = synthesized.stats
-        for name in (
-            "rounds",
-            "champions",
-            "overturn_rate",
-            "refutations",
-            "refutations_per_round",
-            "converged_depth",
-            "root_values",
-            "all_draw",
-            "claim_draw",
-            "thinking_tokens",
-            "total_tokens",
-            "board_descent",
-            "board_frontier",
-        ):
-            self.assertIn(name, stats)
-
     def test_seed_changes_only_presentation_and_board_choices(self):
         sidecar, root, first = synthesize_case("start_d4", seed=640)
         _, _, second = synthesize_case("start_d4", seed=641)
-        self.assertEqual(
-            [audit.move for audit in first.round_audits],
-            [audit.move for audit in second.round_audits],
-        )
-        self.assertNotEqual(first.rows["full"].tokens, second.rows["full"].tokens)
+        left, right = first.rows["full"].tokens, second.rows["full"].tokens
+        self.assertEqual(left[left.index(FINAL) :], right[right.index(FINAL) :])
+        self.assertNotEqual(left, right)
 
 
 class MalformedSidecarTests(unittest.TestCase):

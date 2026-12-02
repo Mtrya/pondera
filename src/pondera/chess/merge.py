@@ -32,9 +32,9 @@ longer entry, which together with a fixed candidate ordering makes the
 encoding a function of the atom stream and the dictionary alone.
 """
 
-import multiprocessing
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import cached_property
 from operator import index as _index
@@ -135,33 +135,18 @@ class MergeDictionary:
         )
 
 
-def _streams(sequences) -> list:
-    streams = []
-    for sequence in sequences:
+def _atom_stream(sequence):
+    if isinstance(sequence, np.ndarray) and sequence.dtype == np.int32:
+        stream = np.asarray(sequence)
+    else:
         stream = np.asarray(sequence, dtype=np.int64)
-        if stream.ndim != 1:
-            raise ValueError("A token stream is one-dimensional")
-        if stream.size:
-            low, high = int(stream.min()), int(stream.max())
-            if low < 0 or high >= MERGE_ID_BASE:
-                raise ValueError("Streams hold atom ids in [0, MERGE_ID_BASE)")
-        streams.append(stream)
-    return streams
-
-
-def _streams32(sequences) -> list:
-    """Validated atom streams in the compact dtype counting joins together."""
-    streams = []
-    for sequence in sequences:
-        stream = np.asarray(sequence, dtype=np.int32)
-        if stream.ndim != 1:
-            raise ValueError("A token stream is one-dimensional")
-        if stream.size:
-            low, high = int(stream.min()), int(stream.max())
-            if low < 0 or high >= MERGE_ID_BASE:
-                raise ValueError("Streams hold atom ids in [0, MERGE_ID_BASE)")
-        streams.append(stream)
-    return streams
+    if stream.ndim != 1:
+        raise ValueError("A token stream is one-dimensional")
+    if stream.size:
+        low, high = int(stream.min()), int(stream.max())
+        if low < 0 or high >= MERGE_ID_BASE:
+            raise ValueError("Streams hold atom ids in [0, MERGE_ID_BASE)")
+    return stream.astype(np.int32, copy=False)
 
 
 def _spans(masses, span_mass) -> list:
@@ -283,29 +268,6 @@ def _count_chunk(streams, max_length, forbidden, partition=0, partitions=1) -> d
     return result
 
 
-_COUNT_STREAMS = None
-_COUNT_MAX_LENGTH = MAX_MERGE_LENGTH
-_COUNT_FORBIDDEN = ()
-_COUNT_PARTITION = (0, 1)
-
-
-def _count_pool_init(max_length, forbidden, partition=(0, 1)):
-    global _COUNT_MAX_LENGTH, _COUNT_FORBIDDEN, _COUNT_PARTITION
-    _COUNT_MAX_LENGTH = max_length
-    _COUNT_FORBIDDEN = forbidden
-    _COUNT_PARTITION = partition
-
-
-def _count_span(span):
-    start, stop = span
-    return _count_chunk(
-        _COUNT_STREAMS[start:stop],
-        _COUNT_MAX_LENGTH,
-        _COUNT_FORBIDDEN,
-        *_COUNT_PARTITION,
-    )
-
-
 def _merge_portions(portions) -> tuple:
     """Sorted-unique (keys, counts) summed over any number of count tables."""
     keys = np.concatenate([portion[0] for portion in portions])
@@ -333,8 +295,8 @@ def count_candidates(
     forbidden atom is never counted. Streams are counted in chunks of about
     ``chunk_atoms`` atoms — sized so one worker's sliding-window and sort
     workspace stays near a few hundred MiB; chunk counts merge exactly
-    because no window crosses a boundary. With ``workers`` above one, forked
-    worker processes count the chunks, inheriting the streams copy-on-write.
+    because no window crosses a boundary. Counting threads share the input
+    arrays and each maps its own chunk through NumPy.
 
     The distinct-key set grows near-linearly with corpus size (measured
     ~2·N^0.89 on release traces, i.e. billions of keys at production scale),
@@ -365,52 +327,38 @@ def count_candidates(
     for atom in forbidden:
         if not 0 <= atom < MERGE_ID_BASE:
             raise ValueError(f"Not an atom id: {atom}")
-    streams = _streams32(sequences)
+    streams = [_atom_stream(sequence) for sequence in sequences]
     spans = _spans([stream.size for stream in streams], chunk_atoms)
     if partitions is None:
         partitions = max(1, sum(stream.size for stream in streams) // 200_000_000)
     if partitions < 1:
         raise ValueError("partitions must be positive")
     retained = {}
-    for partition in range(partitions):
-        partition_start = time.monotonic()
-        if workers > 1 and len(spans) > 1:
-            global _COUNT_STREAMS
-            _COUNT_STREAMS = streams
-            try:
-                context = multiprocessing.get_context("fork")
-                with context.Pool(
-                    workers,
-                    initializer=_count_pool_init,
-                    initargs=(max_length, forbidden, (partition, partitions)),
-                ) as pool:
-                    chunks = pool.map(_count_span, spans)
-            finally:
-                _COUNT_STREAMS = None
-        else:
-            chunks = [
-                _count_chunk(
-                    streams[start:stop],
-                    max_length,
-                    forbidden,
-                    partition,
-                    partitions,
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        for partition in range(partitions):
+            partition_start = time.monotonic()
+
+            def count_span(span, partition=partition):
+                start, stop = span
+                return _count_chunk(
+                    streams[start:stop], max_length, forbidden, partition, partitions
                 )
-                for start, stop in spans
-            ]
-        for length in range(MIN_MERGE_LENGTH, max_length + 1):
-            portions = [chunk.pop(length) for chunk in chunks if length in chunk]
-            if not portions:
-                continue
-            keys, counts = _merge_portions(portions)
-            keep = counts >= min_count
-            if keep.any():
-                retained.setdefault(length, []).append((keys[keep], counts[keep]))
-        print(
-            f"count partition {partition + 1}/{partitions} done in "
-            f"{time.monotonic() - partition_start:.0f}s",
-            flush=True,
-        )
+
+            map_chunks = executor.map if workers > 1 and len(spans) > 1 else map
+            chunks = list(map_chunks(count_span, spans))
+            for length in range(MIN_MERGE_LENGTH, max_length + 1):
+                portions = [chunk.pop(length) for chunk in chunks if length in chunk]
+                if not portions:
+                    continue
+                keys, counts = _merge_portions(portions)
+                keep = counts >= min_count
+                if keep.any():
+                    retained.setdefault(length, []).append((keys[keep], counts[keep]))
+            print(
+                f"count partition {partition + 1}/{partitions} done in "
+                f"{time.monotonic() - partition_start:.0f}s",
+                flush=True,
+            )
     found = []
     for length in range(MIN_MERGE_LENGTH, max_length + 1):
         portions = retained.get(length)
@@ -438,54 +386,48 @@ class MergeEncoder:
         self._encoder = _rules.MergeEncoder(dictionary.entries, MERGE_ID_BASE)
 
     def encode(self, tokens):
-        stream = _streams((tokens,))[0].astype(np.int32)
+        stream = _atom_stream(tokens)
         if not self.dictionary:
             return stream
         encoded = self._encoder.encode(stream.tobytes())
         return np.frombuffer(encoded, dtype=np.int32).copy()
 
 
-_WORKER_STREAMS = None
-_WORKER_ENCODER = None
-
-
-def _encode_pool_init(dictionary):
-    global _WORKER_ENCODER
-    _WORKER_ENCODER = MergeEncoder(dictionary)
-
-
-def _encode_span(span):
-    start, stop = span
-    encoder = _WORKER_ENCODER
-    return [encoder.encode(_WORKER_STREAMS[index]) for index in range(start, stop)]
-
-
 def encode_corpus(sequences, dictionary: MergeDictionary, workers: int = 1) -> list:
     """Encode every atom stream with the dictionary, in input order.
 
-    With ``workers`` above one, forked worker processes encode atom-balanced
-    spans of the stream list, inheriting the streams copy-on-write; the
-    result is identical to sequential encoding.
+    Threads share a Rust encoder and process atom-balanced spans in input
+    order. The Rust search releases the Python GIL.
     """
     if workers < 1:
         raise ValueError("workers must be positive")
     streams = list(sequences)
+    return [
+        encoded
+        for batch in _encode_batches(streams, dictionary, workers)
+        for encoded in batch
+    ]
+
+
+def _encode_batches(streams, dictionary, workers):
     masses = [len(stream) for stream in streams]
-    if workers == 1 or len(streams) < 2 or sum(masses) < 1 << 20:
-        encoder = MergeEncoder(dictionary)
-        return [encoder.encode(stream) for stream in streams]
-    global _WORKER_STREAMS
-    _WORKER_STREAMS = streams
-    try:
-        spans = _spans(masses, max(1, -(-sum(masses) // (workers * 4))))
-        context = multiprocessing.get_context("fork")
-        with context.Pool(
-            workers, initializer=_encode_pool_init, initargs=(dictionary,)
-        ) as pool:
-            chunks = pool.map(_encode_span, spans)
-    finally:
-        _WORKER_STREAMS = None
-    return [encoded for chunk in chunks for encoded in chunk]
+    total = sum(masses)
+    encoder = MergeEncoder(dictionary)
+
+    def encode_span(span):
+        start, stop = span
+        return [encoder.encode(stream) for stream in streams[start:stop]]
+
+    # Keep at most one bounded wave of newly encoded streams in memory.
+    span_mass = max(1, min(1 << 24, -(-total // (workers * 4))))
+    spans = _spans(masses, span_mass)
+    if workers == 1 or len(streams) < 2 or total < 1 << 20:
+        for span in spans:
+            yield encode_span(span)
+        return
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        for start in range(0, len(spans), workers):
+            yield from executor.map(encode_span, spans[start : start + workers])
 
 
 def encode(tokens, dictionary: MergeDictionary) -> np.ndarray:
@@ -556,18 +498,13 @@ def _pair_chunks(encodings, chunk_size):
         )
 
 
-def _merge_counts(encodings, expansions, pool) -> list:
+def _rank_merges(counts, expansions, pool) -> list:
     """Rank the adjacent token pairs of an encoding by realized occurrences.
 
     Merging one pair replaces two tokens by one, so every occurrence saves
     exactly one token; raw pair counts rank the block, with the atoms as the
-    deterministic tie-break. Count packed int32 pairs in bounded NumPy chunks
-    instead of constructing a Python tuple for every occurrence.
+    deterministic tie-break.
     """
-    counts = Counter()
-    for pairs in _pair_chunks(encodings, 1 << 24):
-        keys, frequencies = np.unique(pairs, return_counts=True)
-        counts.update(dict(zip(keys.tolist(), frequencies.tolist())))
     merges = {}
     for pair, count in counts.items():
         left, right = pair >> 32, pair & 0xFFFFFFFF
@@ -576,6 +513,17 @@ def _merge_counts(encodings, expansions, pool) -> list:
             continue
         merges[atoms] = merges.get(atoms, 0) + count
     return sorted(merges, key=lambda atoms: (-merges[atoms], atoms))
+
+
+def _selection_counts(streams, dictionary, workers, *, pairs=None):
+    usage = np.zeros(len(dictionary), dtype=np.int64)
+    for batch in _encode_batches(streams, dictionary, workers):
+        usage += usage_counts(batch, dictionary)
+        if pairs is not None:
+            for packed in _pair_chunks(batch, 1 << 24):
+                keys, frequencies = np.unique(packed, return_counts=True)
+                pairs.update(dict(zip(keys.tolist(), frequencies.tolist())))
+    return usage
 
 
 def select_dictionary(
@@ -597,7 +545,7 @@ def select_dictionary(
     budget, when the encoder produces no new merge, or after ``max_rounds``; a
     final pass drops the entries the encoder did not choose. The entries keep
     their admission order, most valuable first. Encoding passes use
-    ``workers`` forked worker processes when above one.
+    ``workers`` threads when above one.
     """
     if budget < 0:
         raise ValueError("budget must be non-negative")
@@ -610,21 +558,21 @@ def select_dictionary(
     pool = {candidate.atoms for candidate in _unique_candidates(candidates)}
     if budget == 0 or not pool:
         return MergeDictionary(())
-    streams = _streams(sequences)
+    streams = [_atom_stream(sequence) for sequence in sequences]
     entries = []
     for round_index in range(max_rounds):
         if len(entries) >= budget:
             break
         dictionary = MergeDictionary(tuple(entries))
-        encodings = encode_corpus(streams, dictionary, workers=workers)
-        usage = usage_counts(encodings, dictionary)
+        pairs = Counter()
+        usage = _selection_counts(streams, dictionary, workers, pairs=pairs)
         expansions = {
             dictionary.token_id(index): atoms for index, atoms in enumerate(entries)
         }
         entries = [atoms for atoms, count in zip(entries, usage) if count > 0]
         known = set(entries)
         added = 0
-        for atoms in _merge_counts(encodings, expansions, pool):
+        for atoms in _rank_merges(pairs, expansions, pool):
             if atoms in known:
                 continue
             entries.append(atoms)
@@ -641,7 +589,6 @@ def select_dictionary(
             break
     if entries:
         dictionary = MergeDictionary(tuple(entries))
-        encodings = encode_corpus(streams, dictionary, workers=workers)
-        usage = usage_counts(encodings, dictionary)
+        usage = _selection_counts(streams, dictionary, workers)
         entries = [atoms for atoms, count in zip(entries, usage) if count > 0]
     return MergeDictionary(tuple(entries))

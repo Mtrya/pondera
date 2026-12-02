@@ -320,7 +320,9 @@ for raw in sys.stdin:
 """
 
 
-def fixture_engine(directory, manifest_fields=None, timeout=None, extra_cases=()):
+def fixture_engine(
+    directory, manifest_fields=None, timeout=None, extra_cases=(), *, release_workers=1
+):
     directory = Path(directory)
     cases = {}
     roots = []
@@ -355,7 +357,9 @@ def fixture_engine(directory, manifest_fields=None, timeout=None, extra_cases=()
     script.write_text(f"#!{sys.executable}\n" + FAKE_ENGINE, encoding="utf-8")
     script.chmod(0o755)
     config_path = directory / "trace.toml"
-    config_path.write_text(config_text(timeout=timeout), encoding="utf-8")
+    config_path.write_text(
+        config_text(timeout=timeout, release_workers=release_workers), encoding="utf-8"
+    )
     return load_config(config_path), roots, script, golog
 
 
@@ -517,7 +521,10 @@ class EngineFailureIntegrationTests(unittest.TestCase):
             directory = Path(directory)
             pids = directory / "pids"
             config, fixtures, script, golog = fixture_engine(
-                directory, {"fault": "none", "pids": str(pids)}, timeout=60
+                directory,
+                {"fault": "none", "pids": str(pids)},
+                timeout=60,
+                release_workers=2,
             )
             roots = fixtures[:2] + [
                 {**fixtures[2], "root_id": f"failure-{i}"} for i in range(70)
@@ -526,9 +533,6 @@ class EngineFailureIntegrationTests(unittest.TestCase):
             manifest.update(hang_fen=roots[1]["fen"], fail_fen=roots[2]["fen"])
             script.with_suffix(".json").write_text(json.dumps(manifest))
             config_path = directory / "trace.toml"
-            config_path.write_text(
-                config_path.read_text().replace("workers = 8", "workers = 2")
-            )
             input_path = directory / "roots.jsonl"
             input_path.write_text("".join(json.dumps(root) + "\n" for root in roots))
             roots = read_roots(input_path)
@@ -750,10 +754,7 @@ class DirectPipelineIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             config_path = directory / "trace.toml"
-            config_path.write_text(
-                config_text().replace("workers = 8", "workers = 1"),
-                encoding="utf-8",
-            )
+            config_path.write_text(config_text(), encoding="utf-8")
             (directory / "roots.jsonl").write_text(
                 json.dumps(root) + "\n", encoding="utf-8"
             )

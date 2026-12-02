@@ -8,6 +8,7 @@ epoch order. Data-parallel ranks consume interleaved packs, and the DDP
 gradient average is rescaled to the global labeled-token count.
 """
 
+import hashlib
 import importlib
 import json
 import math
@@ -26,17 +27,22 @@ import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel
 
 from pondera.chess.merge import MergeDictionary
+from pondera.chess.vocabulary import END, FINAL
 from pondera.data.packing import (
     PackedDocuments,
     assemble_batch,
+    max_selected_length,
     pack_batches,
     packed_batch_indices,
     select_documents,
 )
 from pondera.models import PonderaModel
-from pondera.models.internals import Internals, attach, detach
+from pondera.models.internals import Internals, attach, dashboard, detach
 from pondera.training.config import DEFAULT_CONFIG_PATH, TrainConfig, load_config
 from pondera.training.muon import build_optimizers
+from pondera.training.probe import PuzzleProbe
+
+CHECKPOINT_FORMAT_VERSION = 4
 
 
 def _module(model):
@@ -131,13 +137,34 @@ def _loss(model, batch):
     return loss, labeled
 
 
-def _validation_loss_sum(model, moved, boundaries):
+def _final_positions(host_ids, boundaries):
+    """Locate each document's FINAL decision position and post-decision suffix."""
+    decision_positions = []
+    suffix_positions = []
+    for start, stop in zip(boundaries[:-1].tolist(), boundaries[1:].tolist()):
+        document = host_ids[start:stop]
+        finals = np.flatnonzero(document == FINAL)
+        if not len(finals):
+            continue
+        final_index = int(finals[-1])
+        if final_index + 1 < len(document):
+            decision_positions.append(start + final_index)
+        ends = np.flatnonzero(document[final_index + 1 :] == END)
+        suffix_stop = (
+            final_index + 1 + int(ends[0]) - 1 if len(ends) else len(document) - 1
+        )
+        if suffix_stop > final_index + 1:
+            suffix_positions.extend(range(start + final_index + 1, start + suffix_stop))
+    return decision_positions, suffix_positions
+
+
+def _validation_token_losses(model, moved):
     logits = _forward(model, moved).float()
-    token_losses = F.cross_entropy(
-        logits, moved["labels"], ignore_index=-100, reduction="none"
-    )
-    return np.add.reduceat(
-        token_losses.cpu().numpy().astype(np.float64), boundaries[:-1]
+    return (
+        F.cross_entropy(logits, moved["labels"], ignore_index=-100, reduction="none")
+        .cpu()
+        .numpy()
+        .astype(np.float64)
     )
 
 
@@ -153,12 +180,17 @@ def validation_loss(
     *,
     collect_internals=False,
     document_losses=None,
+    final_metrics=None,
 ):
     model = _module(model)
     batches = pack_batches(documents.lengths, indices, budget)
     internals = Internals() if collect_internals and rank == 0 and batches else None
     total_loss = 0.0
     total_labeled = 0
+    decision_loss_sum = 0.0
+    decision_count = 0
+    suffix_loss_sum = 0.0
+    suffix_count = 0
     report = {}
     if document_losses is not None:
         positions = {int(document): i for i, document in enumerate(indices)}
@@ -173,16 +205,25 @@ def validation_loss(
             if probe:
                 attach(model, internals)
             try:
-                if document_losses is None:
-                    loss, labeled = _loss(model, moved)
-                    total_loss += float(loss) * labeled
-                    total_labeled += labeled
-                else:
-                    losses = _validation_loss_sum(model, moved, packed["cu_seqlens"])
-                    sums[[positions[int(index)] for index in batch]] = losses
+                token_losses = _validation_token_losses(model, moved)
             finally:
                 if probe:
                     detach(model)
+            if document_losses is None:
+                total_loss += float(token_losses.sum())
+                total_labeled += moved["labeled_tokens"]
+            else:
+                losses = np.add.reduceat(token_losses, packed["cu_seqlens"][:-1])
+                sums[[positions[int(index)] for index in batch]] = losses
+            decision_positions, suffix_positions = _final_positions(
+                packed["input_ids"], packed["cu_seqlens"]
+            )
+            if decision_positions:
+                decision_loss_sum += float(token_losses[decision_positions].sum())
+                decision_count += len(decision_positions)
+            if suffix_positions:
+                suffix_loss_sum += float(token_losses[suffix_positions].sum())
+                suffix_count += len(suffix_positions)
             if probe:
                 report = {
                     "documents": [int(index) for index in batch],
@@ -205,6 +246,24 @@ def validation_loss(
                         "nll_sum": float(loss),
                     }
                     for index, loss in zip(indices, sums, strict=True)
+                )
+        if final_metrics is not None:
+            final_totals = _reduce(
+                [
+                    float(decision_loss_sum),
+                    float(decision_count),
+                    float(suffix_loss_sum),
+                    float(suffix_count),
+                ],
+                device,
+            )
+            if final_totals[1] > 0:
+                final_metrics["val_final_decision_nll"] = (
+                    final_totals[0] / final_totals[1]
+                )
+            if final_totals[3] > 0:
+                final_metrics["val_final_suffix_nll"] = (
+                    final_totals[2] / final_totals[3]
                 )
     finally:
         model.train(was_training)
@@ -240,7 +299,7 @@ def save_training_checkpoint(
     micro_step,
     update,
     presented_documents,
-    indices,
+    selection_digest,
     keep_last,
     swanlab_run_id=None,
 ):
@@ -248,7 +307,7 @@ def save_training_checkpoint(
         raise ValueError("checkpoint_keep_last must be positive")
     model = _module(model)
     payload = {
-        "format_version": 3,
+        "format_version": CHECKPOINT_FORMAT_VERSION,
         **run_config,
         "model_state_dict": model.state_dict(),
         "optimizer_state_dicts": [optimizer.state_dict() for optimizer in optimizers],
@@ -256,7 +315,7 @@ def save_training_checkpoint(
         "update": update,
         "presented_documents": presented_documents,
         "swanlab_run_id": swanlab_run_id,
-        "document_indices": indices.tolist(),
+        "document_indices_sha256": selection_digest,
     }
     snapshot = path.with_name(f"checkpoint-{update:08d}.pth")
     temporary = snapshot.with_suffix(snapshot.suffix + ".tmp")
@@ -278,9 +337,9 @@ def save_training_checkpoint(
             candidate.unlink()
 
 
-def _open_history(path, update):
-    """Discard reports and history after the checkpoint."""
-    for report in path.parent.glob("validation-*"):
+def _prune_validation_reports(path, update):
+    """Discard validation reports after the checkpoint."""
+    for report in path.glob("validation-*"):
         step = report.name.removeprefix("validation-")
         if (
             step.isascii()
@@ -289,18 +348,6 @@ def _open_history(path, update):
             and report.is_dir()
         ):
             shutil.rmtree(report)
-    handle = path.open("a+", buffering=1)
-    handle.seek(0)
-    while True:
-        position = handle.tell()
-        line = handle.readline()
-        if not line:
-            break
-        if not line.endswith("\n") or json.loads(line)["update"] > update:
-            handle.seek(position)
-            handle.truncate()
-            break
-    return handle
 
 
 def train(
@@ -313,9 +360,13 @@ def train(
     device="cpu",
     track=True,
     *,
+    track_project="pondera-model-arch",
+    track_name=None,
+    track_group=None,
     stop_after_update=None,
     validation_internals=False,
     validation_document_steps=(),
+    probe_puzzles=None,
 ):
     config.validate()
     if stop_after_update is not None and (
@@ -330,8 +381,10 @@ def train(
     if world_size > 1:
         dist.barrier()
     documents = PackedDocuments(packed_dir)
+    dictionary = MergeDictionary(documents.manifest.get("merge_entries", ()))
     if model.navigation:
-        model.bind_tokenizer(MergeDictionary(documents.manifest["merge_entries"]))
+        model.bind_tokenizer(dictionary)
+    probe = PuzzleProbe.from_file(probe_puzzles) if probe_puzzles is not None else None
     cap = (
         documents.manifest["max_document_tokens"]
         if config.max_document_tokens is None
@@ -349,13 +402,25 @@ def train(
         if len(validation_indices)
         else 0,
     )
+    if probe is not None:
+        required_budget = max(len(turn.tokens) for turn in probe.turns)
+        if required_budget > validation_budget:
+            raise ValueError(
+                f"Probe requires a validation pack budget of {required_budget} tokens, "
+                f"got {validation_budget}"
+            )
     if not len(indices):
         raise ValueError("No eligible training documents selected")
-    maximum = int(documents.lengths[indices].max())
-    if maximum > config.max_pack_tokens:
-        raise ValueError(
-            f"Selected document length {maximum} exceeds max_pack_tokens={config.max_pack_tokens}"
-        )
+    if cap > config.max_pack_tokens:
+        maximum = max_selected_length(documents.lengths, indices)
+        if maximum > config.max_pack_tokens:
+            raise ValueError(
+                f"Selected document length {maximum} exceeds max_pack_tokens={config.max_pack_tokens}"
+            )
+    # Hash ordered, little-endian int64 IDs so the saved identity is portable.
+    selection_digest = hashlib.sha256(
+        np.ascontiguousarray(indices, dtype="<i8")
+    ).hexdigest()
     run_config = {
         "arch": model.architecture,
         "model_config": model_config,
@@ -379,6 +444,12 @@ def train(
             )
         },
     }
+    if probe is not None:
+        run_config["probe_puzzles"] = {
+            "path": str(Path(probe_puzzles).resolve()),
+            "sha256": probe.sha256,
+            "count": len(probe.puzzles),
+        }
     if run_config["data_identity"]["source_dataset_id"] is None:
         raise ValueError("Packed training data needs a dataset_id from encoding")
     model.to(device)
@@ -391,14 +462,35 @@ def train(
         optimizer=config.optimizer,
     )
     micro_step = update = presented_documents = 0
+    swanlab_run_id = None
     if resume is not None:
         state = torch.load(resume, map_location=device, weights_only=True)
-        if state["format_version"] != 3:
+        version = state["format_version"]
+        if version not in (3, CHECKPOINT_FORMAT_VERSION):
             raise ValueError("Unsupported training checkpoint format")
+        swanlab_run_id = state.get("swanlab_run_id")
+        saved_probe = state.get("probe_puzzles")
+        if (
+            track
+            and swanlab_run_id is not None
+            and saved_probe is not None
+            and saved_probe.get("sha256")
+            != (run_config.get("probe_puzzles") or {}).get("sha256")
+        ):
+            raise ValueError("Resume probe puzzle digest differs from checkpoint")
         for key in ("arch", "model_config", "data_identity", "tokenizer_identity"):
             if state[key] != run_config[key]:
                 raise ValueError(f"Resume {key} differs from checkpoint")
-        if state["document_indices"] != indices.tolist():
+        if version == 3:
+            saved_indices = state.pop("document_indices")
+            selection_matches = len(saved_indices) == len(indices) and all(
+                saved == current
+                for saved, current in zip(saved_indices, indices, strict=True)
+            )
+            del saved_indices
+        else:
+            selection_matches = state["document_indices_sha256"] == selection_digest
+        if not selection_matches:
             raise ValueError("Resume document selection differs from checkpoint")
         saved_config = state["train_config"]
         for key in ("seed", "max_pack_tokens", "packs_per_update"):
@@ -426,7 +518,6 @@ def train(
         (limit for limit in (config.updates, stop_after_update) if limit is not None),
         default=None,
     )
-    swanlab_run_id = state.get("swanlab_run_id") if resume is not None else None
     schedule_documents = (
         int(len(indices) * config.presentations) if config.updates is None else None
     )
@@ -452,20 +543,20 @@ def train(
         logdir = output_dir / "swanlog"
         logdir.mkdir(exist_ok=True)
         tracker = swanlab.init(
-            project="pondera-model-arch",
-            experiment_name=output_dir.name,
+            project=track_project,
+            name=output_dir.name if track_name is None else track_name,
+            group=track_group,
             config=run_config,
-            logdir=logdir,
+            log_dir=str(logdir),
             id=swanlab_run_id,
             resume="allow",
         )
-        swanlab_run_id = tracker.public.run_id
+        swanlab_run_id = tracker.id
     if rank == 0:
         (output_dir / "config.json").write_text(json.dumps(run_config, indent=2) + "\n")
     history = []
-    history_log = (
-        _open_history(output_dir / "history.jsonl", update) if rank == 0 else None
-    )
+    if rank == 0:
+        _prune_validation_reports(output_dir, update)
     batch_stream = packed_batch_indices(
         documents,
         indices,
@@ -538,6 +629,11 @@ def train(
                     loss, _ = _loss(model, moved)
                     (loss * (weight * world_size / total_labeled)).backward()
                 update_loss += loss.detach() * weight
+            grad_norm = torch.nn.utils.get_total_norm(
+                parameter.grad
+                for parameter in model.parameters()
+                if parameter.grad is not None
+            )
             # Use the budget fraction completed by this update, including a short final batch.
             progress = (
                 (update + 1) / config.updates
@@ -563,6 +659,7 @@ def train(
                 "update": update,
                 "micro_step": micro_step,
                 "loss": update_loss,
+                "grad_norm": float(grad_norm),
                 "tokens": total_tokens,
                 "labeled_tokens": total_labeled,
                 "presentations": presented_documents / len(indices),
@@ -574,17 +671,17 @@ def train(
                 "muon_lr": optimizers[0].param_groups[0]["lr"],
                 "adamw_lr": optimizers[1].param_groups[0]["lr"],
             }
+            at_boundary = (
+                presented_documents == target_documents or update == update_limit
+            )
             if update in validation_document_steps or (
                 len(validation_indices)
                 and config.val_every
-                and (
-                    update % config.val_every == 0
-                    or presented_documents == target_documents
-                    or update == stop_after_update
-                )
+                and (update % config.val_every == 0 or at_boundary)
             ):
                 validation_started = time.monotonic()
                 document_losses = [] if update in validation_document_steps else None
+                final_metrics = {}
                 (
                     record["val_loss"],
                     record["val_labeled_tokens"],
@@ -599,7 +696,9 @@ def train(
                     world_size,
                     collect_internals=validation_internals,
                     document_losses=document_losses,
+                    final_metrics=final_metrics,
                 )
+                record.update(final_metrics)
                 if internals:
                     record["internals"] = internals
                 if rank == 0 and document_losses is not None:
@@ -610,14 +709,78 @@ def train(
                         run_config["data_identity"]["source_dataset_id"],
                     )
                 record["validation_seconds"] = time.monotonic() - validation_started
+            if probe is not None:
+                run_zero_probe = bool(config.val_every) and (
+                    update % config.val_every == 0 or at_boundary
+                )
+                run_think_probe = bool(config.probe_think_every) and (
+                    update % config.probe_think_every == 0 or at_boundary
+                )
+                if run_zero_probe or run_think_probe:
+                    zero_metrics, subset_first, subset_whole = probe.evaluate_zero(
+                        _module(model),
+                        device,
+                        validation_budget,
+                        rank,
+                        world_size,
+                        dictionary=dictionary,
+                        subset_size=config.probe_think_puzzles,
+                    )
+                    probe_record = dict(zero_metrics)
+                    if run_think_probe:
+                        probe_record.update(
+                            probe.evaluate_thinking(
+                                _module(model),
+                                dictionary,
+                                device,
+                                rank,
+                                world_size,
+                                subset_size=config.probe_think_puzzles,
+                                reasoning_tokens=config.probe_reasoning_tokens,
+                                zero_subset_first_acc=subset_first,
+                                zero_subset_whole_acc=subset_whole,
+                            )
+                        )
+                    record["probe"] = probe_record
             history.append(record)
             if tracker is not None:
-                tracker.log(
-                    {key: value for key, value in record.items() if key != "internals"},
-                    step=update,
-                )
-            if history_log is not None:
-                history_log.write(json.dumps(record) + "\n")
+                values = {
+                    "training/nll": record["loss"],
+                    "training/grad_norm": record["grad_norm"],
+                    "training/batch_tokens": record["tokens"],
+                    "training/tokens_per_second": record["tokens_per_second"],
+                    "training/muon_lr": record["muon_lr"],
+                    "training/adamw_lr": record["adamw_lr"],
+                }
+                if "val_loss" in record:
+                    values["development/full_document_nll"] = record["val_loss"]
+                if "val_final_decision_nll" in record:
+                    values["development/final_decision_nll"] = record[
+                        "val_final_decision_nll"
+                    ]
+                if "val_final_suffix_nll" in record:
+                    values["development/final_suffix_nll"] = record[
+                        "val_final_suffix_nll"
+                    ]
+                if "probe" in record:
+                    for key, value in record["probe"].items():
+                        if (
+                            key
+                            not in {
+                                "zero_puzzles",
+                                "zero_turns",
+                                "think_puzzles",
+                                "think_turns",
+                                "zero_seconds",
+                                "think_seconds",
+                            }
+                            and value is not None
+                        ):
+                            values[f"probe/{key}"] = value
+                if "internals" in record:
+                    values.update(dashboard(record["internals"]))
+                tracker.log(values, step=update)
+            if rank == 0:
                 print(json.dumps(record), flush=True)
             if (
                 rank == 0
@@ -632,7 +795,7 @@ def train(
                     micro_step,
                     update,
                     presented_documents,
-                    indices,
+                    selection_digest,
                     keep_last=config.checkpoint_keep_last,
                     swanlab_run_id=swanlab_run_id,
                 )
@@ -645,13 +808,11 @@ def train(
                 micro_step,
                 update,
                 presented_documents,
-                indices,
+                selection_digest,
                 keep_last=config.checkpoint_keep_last,
                 swanlab_run_id=swanlab_run_id,
             )
     finally:
-        if history_log is not None:
-            history_log.close()
         if tracker is not None:
             tracker.finish()
     if world_size > 1:
@@ -680,8 +841,12 @@ def main():
     parser.add_argument("--stop-after-update", type=int)
     parser.add_argument("--validation-internals", action="store_true")
     parser.add_argument("--validation-document-steps", nargs="+", type=int, default=())
+    parser.add_argument("--probe-puzzles", type=Path)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--track", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--track-project", default="pondera-model-arch")
+    parser.add_argument("--track-name", default=None)
+    parser.add_argument("--track-group", default=None)
     args = parser.parse_args()
     model_settings, config = load_config(args.config)
     if args.max_presented_documents is not None:
@@ -701,9 +866,13 @@ def main():
         resume=args.resume,
         device=args.device,
         track=args.track,
+        track_project=args.track_project,
+        track_name=args.track_name,
+        track_group=args.track_group,
         stop_after_update=args.stop_after_update,
         validation_internals=args.validation_internals,
         validation_document_steps=args.validation_document_steps,
+        probe_puzzles=args.probe_puzzles,
     )
     if result["rank"] == 0:
         print(

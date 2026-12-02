@@ -1,17 +1,17 @@
 """Fit and measure merge dictionaries on stored trace atom IDs."""
 
 import json
-import multiprocessing
 import random
 import resource
 import sys
 import time
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 
 import numpy as np
-import pyarrow.compute as pc
 
 from pondera.chess.merge import (
     count_candidates,
@@ -115,31 +115,29 @@ def load_rows(release, *, max_roots=None, workers=1, split=None):
         ):
             if manifest.get(field) != expected:
                 raise ValueError(f"Unsupported {field} in {release}")
-    remaining = max_roots
-    tasks = []
-    for path, expected, _ in parquet_sources(release, manifest):
-        limit = None
-        if remaining is not None:
-            # Count the selected split before scheduling atom reads.
-            available = expected
-            if split is not None and expected:
-                file = open_trace_shard(path, expected, ["split"])
-                labels = file.read(columns=["split"], use_threads=False)["split"]
-                available = pc.sum(pc.equal(labels, split)).as_py() or 0
-            limit = min(remaining, available)
-            if not limit:
-                continue
-            remaining -= limit
-        tasks.append((path, expected, str(release), split, limit))
-        if remaining == 0:
-            break
-    if workers > 1 and len(tasks) > 1:
-        context = multiprocessing.get_context("spawn")
-        with context.Pool(workers) as pool:
-            groups = pool.map(_load_shard, tasks)
-    else:
-        groups = [_load_shard(task) for task in tasks]
-    return [row for group in groups for row in group]
+    tasks = (
+        (path, expected, str(release), split, max_roots)
+        for path, expected, _ in parquet_sources(release, manifest)
+    )
+    rows = []
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        pending = deque(
+            executor.submit(_load_shard, task) for task in islice(tasks, workers)
+        )
+        while pending:
+            group = pending.popleft().result()
+            if max_roots is not None:
+                rows.extend(group[: max_roots - len(rows)])
+                if len(rows) == max_roots:
+                    for future in pending:
+                        future.cancel()
+                    break
+            else:
+                rows.extend(group)
+            task = next(tasks, None)
+            if task is not None:
+                pending.append(executor.submit(_load_shard, task))
+    return rows
 
 
 def _empty():
@@ -174,36 +172,41 @@ def _summary(rows):
 
 
 def _measure(rows, dictionary, workers=1):
-    encodings = encode_traces((row.atoms for row in rows), dictionary, workers=workers)
-    usage = usage_counts(encodings, dictionary)
+    usage = np.zeros(len(dictionary), dtype=np.int64)
     total = _empty()
     slices = {
         name: {}
         for name in ("presentation", "search", "length", "release_split", "release")
     }
     lengths = []
-    for row, encoded in zip(rows, encodings):
-        atoms, tokens = len(row.atoms), len(encoded)
-        _add(total, atoms, tokens)
-        lengths.append(tokens)
-        length = (
-            "<1k"
-            if atoms < 1024
-            else "1k-8k"
-            if atoms < 8192
-            else "8k-32k"
-            if atoms < 32768
-            else "32k+"
+    for start in range(0, len(rows), 512):
+        batch = rows[start : start + 512]
+        encodings = encode_traces(
+            (row.atoms for row in batch), dictionary, workers=workers
         )
-        keys = {
-            "presentation": row.presentation,
-            "search": f"W{row.width}/D{row.depth}",
-            "length": length,
-            "release_split": row.split,
-            "release": row.release,
-        }
-        for kind, key in keys.items():
-            _add(slices[kind].setdefault(key, _empty()), atoms, tokens)
+        usage += usage_counts(encodings, dictionary)
+        for row, encoded in zip(batch, encodings, strict=True):
+            atoms, tokens = len(row.atoms), len(encoded)
+            _add(total, atoms, tokens)
+            lengths.append(tokens)
+            length = (
+                "<1k"
+                if atoms < 1024
+                else "1k-8k"
+                if atoms < 8192
+                else "8k-32k"
+                if atoms < 32768
+                else "32k+"
+            )
+            keys = {
+                "presentation": row.presentation,
+                "search": f"W{row.width}/D{row.depth}",
+                "length": length,
+                "release_split": row.split,
+                "release": row.release,
+            }
+            for kind, key in keys.items():
+                _add(slices[kind].setdefault(key, _empty()), atoms, tokens)
     result = {
         **_ratio(total),
         "used": int((usage > 0).sum()),
@@ -264,11 +267,12 @@ def build_profile(
     top=20,
     workers=1,
     on_tier=None,
+    measure=True,
 ):
     """Count candidates, select dictionaries, and stream corpus measurements.
 
-    ``workers`` parallelizes loading, candidate counting, selection encoding,
-    and measurement across processes without changing any result.
+    Parquet loading, NumPy counting, and Rust encoding use threads. An
+    explicit compression profile can also measure a fitted dictionary.
     """
     started = time.monotonic()
     releases = [Path(release).resolve() for release in releases]
@@ -368,6 +372,9 @@ def build_profile(
         },
         "tiers": [],
     }
+    del loaded, heldout_positions, positions, selection_positions, selection_rows
+    if not measure:
+        del fitting, heldout
     dictionaries = {}
     for size in vocab_sizes:
         composites = size - CHESS_VOCAB_SIZE
@@ -387,23 +394,25 @@ def build_profile(
             f"{select_seconds:.0f}s",
             flush=True,
         )
-        measure_start = time.monotonic()
-        measured, usage = _measure(fitting, dictionary, workers=workers)
-        unseen, _ = _measure(heldout, dictionary, workers=workers)
-        print(f"measured in {time.monotonic() - measure_start:.0f}s", flush=True)
+        tier = {
+            "vocab_size": size,
+            "block": round_block,
+            "entries": len(dictionary),
+            "select_seconds": select_seconds,
+        }
+        if measure:
+            measure_start = time.monotonic()
+            measured, usage = _measure(fitting, dictionary, workers=workers)
+            unseen, _ = _measure(heldout, dictionary, workers=workers)
+            print(f"measured in {time.monotonic() - measure_start:.0f}s", flush=True)
+            tier.update(
+                measurement=measured,
+                heldout=unseen,
+                top=_top(dictionary, usage, top),
+                measure_seconds=time.monotonic() - measure_start,
+            )
         dictionaries[size] = dictionary
-        document["tiers"].append(
-            {
-                "vocab_size": size,
-                "block": round_block,
-                "entries": len(dictionary),
-                "measurement": measured,
-                "heldout": unseen,
-                "top": _top(dictionary, usage, top),
-                "select_seconds": select_seconds,
-                "measure_seconds": time.monotonic() - measure_start,
-            }
-        )
+        document["tiers"].append(tier)
         if on_tier is not None:
             on_tier(document["tiers"][-1])
     document["timing"]["total_seconds"] = time.monotonic() - started
@@ -421,34 +430,47 @@ def render_report(document, title="Merge dictionary profile"):
     lines = [
         f"# {title}",
         "",
-        f"Candidate counting and measurement use {corpus['fitting']['rows']:,} rows "
+        f"Candidate counting uses {corpus['fitting']['rows']:,} rows "
         f"across their stored presentations. Selection uses {corpus['selection']['rows']:,} rows.",
         "",
         f"Fitting split: {corpus['fit_split']}; optional root holdout: "
         f"{corpus['holdout_fraction']:.3f}. Original dataset split labels are preserved.",
         "",
-        "| vocab size | entries | encoded tokens | corpus ratio | active entries | held-out ratio |",
-        "|---:|---:|---:|---:|---:|---:|",
     ]
-    for tier in document["tiers"]:
-        measured = tier["measurement"]
-        lines.append(
-            f"| {tier['vocab_size']:,} | {tier['entries']:,} | {measured['tokens']:,} | "
-            f"{_percent(measured['ratio'])} | {measured['used']:,} | "
-            f"{_percent(tier['heldout']['ratio'])} |"
+    measured_tiers = [tier for tier in document["tiers"] if "measurement" in tier]
+    if measured_tiers:
+        lines.extend(
+            [
+                "| vocab size | entries | encoded tokens | corpus ratio | active entries | held-out ratio |",
+                "|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for tier in measured_tiers:
+            measured = tier["measurement"]
+            lines.append(
+                f"| {tier['vocab_size']:,} | {tier['entries']:,} | {measured['tokens']:,} | "
+                f"{_percent(measured['ratio'])} | {measured['used']:,} | "
+                f"{_percent(tier['heldout']['ratio'])} |"
+            )
+    else:
+        lines.extend(
+            [
+                "| vocab size | learned entries |",
+                "|---:|---:|",
+                *(
+                    f"| {tier['vocab_size']:,} | {tier['entries']:,} |"
+                    for tier in document["tiers"]
+                ),
+            ]
         )
     lines += [
-        "",
-        "Ratio is encoded tokens / base atoms. n/a means no measurement, not zero compression.",
         "",
         "## Resources",
         "",
         f"Total: {document['timing']['total_seconds']:.3f} s; "
         f"process peak RSS: {document['timing']['peak_rss_bytes']:,} bytes.",
-        "",
-        "## Top composites",
     ]
-    for tier in document["tiers"]:
+    for tier in measured_tiers:
         lines += [
             "",
             f"### Vocabulary size {tier['vocab_size']}",

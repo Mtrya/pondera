@@ -7,6 +7,7 @@ from importlib.util import find_spec
 import torch
 
 from pondera.models import PonderaModel
+from pondera.models.block_attn_res import DepthRead, summarize
 from pondera.models.internals import Internals, attach, detach
 from pondera.models.softmax import (
     CausalSelfAttention,
@@ -14,6 +15,7 @@ from pondera.models.softmax import (
     situ_glu,
     varlen_attention,
 )
+from pondera.training.muon import split_parameters
 
 MODEL = dict(
     segments=[
@@ -41,6 +43,40 @@ def packed_ids():
     return torch.randint(0, 61, (11,)), torch.tensor([0, 5, 11], dtype=torch.int32)
 
 
+# Prelude, a looped core of four blocks, and a coda.
+LOOP_SEGMENTS = (
+    {"blocks": [{"attention": "kda", "group_end": True}]},
+    {
+        "repeat": 2,
+        "blocks": [
+            "kda",
+            {"attention": "kda", "group_end": True},
+            "kda",
+            {"attention": "softmax", "group_end": True},
+        ],
+    },
+    {"blocks": [{"attention": "softmax", "group_end": True}]},
+)
+
+
+def loop_config(repeat=2, block_attn_res=True):
+    """Settings for a tiny model whose middle segment runs ``repeat`` times."""
+    segments = [
+        dict(LOOP_SEGMENTS[0]),
+        {**LOOP_SEGMENTS[1], "repeat": repeat},
+        dict(LOOP_SEGMENTS[2]),
+    ]
+    return dict(
+        segments=segments,
+        block_attn_res=block_attn_res,
+        hidden_size=32,
+        intermediate_size=48,
+        num_heads=4,
+        num_kv_heads=2,
+        vocab_size=61,
+    )
+
+
 class ModelTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(1)
@@ -63,7 +99,6 @@ class ModelTests(unittest.TestCase):
                 ],
             }
         ).eval()
-        split.load_state_dict(grouped.state_dict())
         ids, cu = packed_ids()
         for model, expected in (
             (grouped, [0, 1, 2, 3, 1, 2, 3, 4]),
@@ -90,14 +125,6 @@ class ModelTests(unittest.TestCase):
                 _, cache = model.forward_cached(ids[:4], [0, 4])
                 logits, _ = model.forward_cached(ids[4:5], [0, 5], cache)
             torch.testing.assert_close(logits[-1], full[-1], rtol=1e-5, atol=2e-6)
-
-    def test_uniform_depth_attention_preserves_the_one_pass_function(self):
-        model = PonderaModel(**MODEL).eval()
-        ids, cu = packed_ids()
-        with torch.inference_mode():
-            repeated = model(ids, cu)
-            model.override_repetitions(1)
-            torch.testing.assert_close(repeated, model(ids, cu), rtol=1e-5, atol=2e-6)
 
     def test_later_documents_and_future_tokens_cannot_change_earlier_logits(self):
         ids, cu = packed_ids()
@@ -191,8 +218,8 @@ class ModelTests(unittest.TestCase):
             report = internals.report()
         finally:
             detach(self.model)
-        # The key names are the contract consumed by the training history and
-        # the SwanLab monitor.
+        # The key names are the contract consumed by the per-update records
+        # and the SwanLab panel.
         for key in (
             "residual/embedding",
             "residual/seg1/entry",
@@ -201,6 +228,10 @@ class ModelTests(unittest.TestCase):
             "delta/seg1/pass1/grp1",
             "read/pos2/pass1/effective",
             "read/pos2/pass2/max_prob",
+            "loop_msg/pos2/pass2/forget",
+            "loop_msg/pos2/pass2/gain",
+            "loop_msg/pos2/pass2/effective",
+            "loop_msg/pos8/exit/pass2/gain",
             "kda/lay02/pass1/beta",
             "kda/lay02/pass2/retention",
             "kda/lay02/pass2/gate",
@@ -251,6 +282,258 @@ class ModelTests(unittest.TestCase):
         torch.testing.assert_close(
             torch.cat((prefix, last)), full, rtol=0.02, atol=0.002
         )
+
+
+class LoopExecutionTests(unittest.TestCase):
+    def setUp(self):
+        torch.set_num_threads(1)
+
+    def routed_model(self, repeat, block_attn_res=True, seed=13):
+        """A fresh training-mode model whose depth reads route actively."""
+        torch.manual_seed(seed)
+        model = PonderaModel(**loop_config(repeat, block_attn_res)).train()
+        with torch.no_grad():
+            for read in model.depth_reads:
+                read.query.normal_(std=0.15)
+        return model
+
+    @staticmethod
+    def decode_steps(model, ids, cu):
+        """Decode each document token by token from its step zero."""
+        steps = []
+        for start, stop in zip(cu[:-1].tolist(), cu[1:].tolist()):
+            caches = None
+            for index in range(start, stop):
+                logits, caches = model.forward_cached(
+                    ids[index : index + 1],
+                    torch.tensor([0, index + 1 - start], dtype=torch.int32),
+                    caches,
+                )
+                steps.append(logits)
+        return torch.cat(steps)
+
+    def check_muon_split(self, model):
+        muon_params, adamw_params = split_parameters(model)
+        muon_ids = {id(param) for param in muon_params}
+        adamw_ids = {id(param) for param in adamw_params}
+        all_ids = {id(param) for param in model.parameters()}
+        self.assertEqual(muon_ids | adamw_ids, all_ids)
+        self.assertEqual(len(muon_ids) + len(adamw_ids), len(all_ids))
+        for param in muon_params:
+            self.assertEqual(param.ndim, 2)
+            self.assertGreater(param.norm().item(), 0.0)
+        for param in model.parameters():
+            if param.ndim != 2:
+                self.assertIn(id(param), adamw_ids)
+
+    def test_repeat_one_matches_non_looped_baseline(self):
+        torch.manual_seed(11)
+        ids, cu = packed_ids()
+        labels = torch.randint(0, 61, ids.shape)
+        plain_config = loop_config(repeat=1)
+        plain_config["segments"] = [
+            {"blocks": segment["blocks"]} for segment in plain_config["segments"]
+        ]
+        torch.manual_seed(11)
+        baseline = PonderaModel(**plain_config).train()
+        torch.manual_seed(11)
+        looped = PonderaModel(**loop_config(repeat=1)).train()
+        expected_state = baseline.state_dict()
+        observed_state = looped.state_dict()
+        self.assertEqual(list(expected_state), list(observed_state))
+        for key, tensor in expected_state.items():
+            self.assertEqual(tensor.shape, observed_state[key].shape)
+        looped.load_state_dict(expected_state)
+        expected_logits = baseline(ids, cu)
+        observed_logits = looped(ids, cu)
+        torch.testing.assert_close(expected_logits, observed_logits, rtol=0, atol=0)
+        torch.nn.functional.cross_entropy(expected_logits, labels).backward()
+        torch.nn.functional.cross_entropy(observed_logits, labels).backward()
+        for expected, observed in zip(baseline.parameters(), looped.parameters()):
+            torch.testing.assert_close(expected.grad, observed.grad, rtol=0, atol=0)
+
+    def test_repeated_passes_have_nonzero_step_zero_gradients(self):
+        last_block = (
+            len(LOOP_SEGMENTS[0]["blocks"]) + len(LOOP_SEGMENTS[1]["blocks"]) - 1
+        )
+        for block_attn_res in (True, False):
+            with self.subTest(block_attn_res=block_attn_res):
+                torch.manual_seed(12)
+                model = PonderaModel(
+                    **loop_config(repeat=3, block_attn_res=block_attn_res)
+                ).train()
+                exits = []
+                original_block = model._block
+
+                def tracked_block(index, *args, **kwargs):
+                    residual, cache = original_block(index, *args, **kwargs)
+                    if index == last_block:
+                        residual.retain_grad()
+                        exits.append(residual)
+                    return residual, cache
+
+                model._block = tracked_block
+                ids, cu = packed_ids()
+                labels = torch.randint(0, 61, ids.shape)
+                torch.nn.functional.cross_entropy(model(ids, cu), labels).backward()
+                self.assertEqual(len(exits), 3)
+                for residual in exits:
+                    norm = residual.grad.norm().item()
+                    self.assertTrue(math.isfinite(norm))
+                    self.assertGreater(norm, 0.0)
+                for parameter in model.parameters():
+                    self.assertIsNotNone(parameter.grad)
+                self.check_muon_split(model)
+
+    def test_loop_causality_packed_cached_and_checkpointing(self):
+        for repeat in (2, 3):
+            for block_attn_res in (True, False):
+                with self.subTest(repeat=repeat, block_attn_res=block_attn_res):
+                    model = self.routed_model(repeat, block_attn_res)
+                    ids, cu = packed_ids()
+                    with torch.no_grad():
+                        base = model(ids, cu)
+                        changed = ids.clone()
+                        changed[5:] = torch.randint(0, 61, (6,))
+                        torch.testing.assert_close(
+                            base[:5], model(changed, cu)[:5], rtol=0, atol=0
+                        )
+                        changed = ids.clone()
+                        changed[7] = (changed[7] + 1) % 61
+                        torch.testing.assert_close(
+                            base[:7], model(changed, cu)[:7], rtol=0, atol=0
+                        )
+                        separate = torch.cat(
+                            [
+                                model(
+                                    ids[start:stop],
+                                    torch.tensor([0, stop - start], dtype=torch.int32),
+                                )
+                                for start, stop in ((0, 5), (5, 11))
+                            ]
+                        )
+                    torch.testing.assert_close(base, separate, rtol=1e-3, atol=1e-4)
+                    with torch.no_grad():
+                        steps = self.decode_steps(model, ids, cu)
+                    torch.testing.assert_close(base, steps, rtol=1e-3, atol=1e-4)
+                    self.check_activation_checkpointing(repeat, block_attn_res, ids, cu)
+
+    def check_activation_checkpointing(self, repeat, block_attn_res, ids, cu):
+        labels = torch.randint(0, 61, ids.shape)
+        original = self.routed_model(repeat, block_attn_res)
+        recomputed = self.routed_model(repeat, block_attn_res)
+        recomputed.load_state_dict(original.state_dict())
+        recomputed.activation_checkpointing = True
+
+        def forward_with_saved_elements(model):
+            saved = []
+
+            def pack(tensor):
+                saved.append(tensor.numel())
+                return tensor
+
+            with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+                logits = model(ids, cu)
+            return logits, sum(saved)
+
+        logits, saved_elements = forward_with_saved_elements(original)
+        checkpointed_logits, checkpointed_saved = forward_with_saved_elements(
+            recomputed
+        )
+        self.assertLess(checkpointed_saved, saved_elements)
+        torch.testing.assert_close(logits, checkpointed_logits, rtol=0, atol=0)
+        torch.nn.functional.cross_entropy(logits, labels).backward()
+        torch.nn.functional.cross_entropy(checkpointed_logits, labels).backward()
+        for expected, observed in zip(original.parameters(), recomputed.parameters()):
+            torch.testing.assert_close(expected.grad, observed.grad, rtol=0, atol=0)
+
+    def test_override_repetitions_and_internals(self):
+        torch.manual_seed(14)
+        ids, cu = packed_ids()
+        model = self.routed_model(2, seed=14).eval()
+        for repetitions in (1, 3):
+            model.override_repetitions(repetitions)
+            with torch.no_grad():
+                full = model(ids, cu)
+                steps = self.decode_steps(model, ids, cu)
+            torch.testing.assert_close(full, steps, rtol=1e-3, atol=1e-4)
+
+        non_looped = self.routed_model(1, seed=14).eval()
+        with self.assertRaises(ValueError):
+            non_looped.override_repetitions(2)
+
+        internals_model = self.routed_model(2, seed=14).eval()
+        with torch.no_grad():
+            expected = internals_model(ids, cu)
+        internals = Internals()
+        attach(internals_model, internals)
+        try:
+            with torch.no_grad():
+                observed = internals_model(ids, cu)
+            report = internals.report()
+        finally:
+            detach(internals_model)
+        self.assertTrue(torch.equal(expected, observed))
+        for key in (
+            "residual/seg1/entry",
+            "residual/seg1/pass1/exit",
+            "residual/seg1/pass2/exit",
+        ):
+            self.assertIn(key, report)
+            self.assertTrue(math.isfinite(report[key]))
+        self.assertTrue(all(math.isfinite(value) for value in report.values()))
+
+    @unittest.skipUnless(
+        torch.cuda.is_available(), "Triton depth_read check needs CUDA"
+    )
+    def test_triton_depth_read_matches_eager_for_extended_sources(self):
+        from pondera.models._depth_read_triton import depth_read
+
+        torch.manual_seed(15)
+        device = torch.device("cuda")
+        rows, width = 13, 32
+        for source_count in (2, 7, 9, 12, 13, 17, 25):
+            with self.subTest(sources=source_count):
+                read = DepthRead(width).to(device)
+                weight = torch.randn(width, device=device)
+                with torch.no_grad():
+                    read.query.copy_(weight)
+                weight = weight.requires_grad_(True)
+                # Separate leaves per path: the fused kernel folds the
+                # inverse-RMS derivative into the value gradients, while
+                # the eager reference derives it through autograd.
+                seeded = [
+                    torch.randn(rows, width, device=device) for _ in range(source_count)
+                ]
+                eager_values = [value.clone().requires_grad_(True) for value in seeded]
+                triton_values = [value.clone().requires_grad_(True) for value in seeded]
+                gradient = torch.randn(rows, width, device=device)
+
+                expected = read(
+                    sum(eager_values),
+                    [summarize(value) for value in eager_values],
+                )
+                expected.backward(gradient)
+
+                actual = source_count * depth_read(
+                    [summarize(value) for value in triton_values],
+                    weight,
+                )
+                actual.backward(gradient)
+
+                torch.testing.assert_close(
+                    expected.detach(), actual.detach(), rtol=1e-3, atol=1e-4
+                )
+                torch.testing.assert_close(
+                    read.query.grad, weight.grad, rtol=1e-3, atol=1e-4
+                )
+                for eager_value, triton_value in zip(eager_values, triton_values):
+                    torch.testing.assert_close(
+                        eager_value.grad,
+                        triton_value.grad,
+                        rtol=1e-3,
+                        atol=1e-4,
+                    )
 
 
 class NPUAttentionTests(unittest.TestCase):

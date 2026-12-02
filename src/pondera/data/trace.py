@@ -9,11 +9,10 @@ producer output and synthesizes presentation rows without replaying the search.
 import json
 import math
 import random
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
-from typing import NamedTuple
 
 import numpy as np
 import orjson
@@ -22,6 +21,7 @@ from pondera.chess import _rules as rules
 from pondera.chess.codec import (
     decode_board,
     decode_value_token,
+    encode_board,
     mate_token,
     value_bin,
 )
@@ -1513,32 +1513,21 @@ def parse_sidecar(lines, teacher_width=1, source="<sidecar>"):
         rank = end_event.get("rank")
         if not isinstance(rank, list) or len(rank) != effective_width:
             raise SynthesisError(f"round {round_number} rank is invalid")
-        previous_raw = None
+        # Rank entries follow the engine's root order. With Syzygy tablebases
+        # active, Stockfish groups root moves by TB rank before the search, so
+        # the reported order need not be sorted by raw and the top entry need
+        # not carry the largest raw. Each entry is still validated
+        # structurally here, and matched against an exact establishing
+        # candidate of its own move below.
         for entry in rank:
             if not isinstance(entry, dict):
                 raise SynthesisError("round_end.rank entry is not an object")
             _text(entry.get("move"), "round_end.rank.move")
-            raw, cp, wdl = _check_cp_wdl(entry, value_mate, max_ply, "round_end.rank")
-            if previous_raw is not None and raw > previous_raw:
-                raise SynthesisError("round_end.rank is not sorted by raw")
-            previous_raw = raw
+            _check_cp_wdl(entry, value_mate, max_ply, "round_end.rank")
             pv = entry.get("pv")
             if not isinstance(pv, list) or not pv or pv[0] != entry["move"]:
                 raise SynthesisError("round_end.rank.pv does not start with its move")
             _legal_line(fen, 1, [str(move) for move in pv])
-        top = rank[0]
-        top_raw, top_cp, top_wdl = _check_cp_wdl(
-            top, value_mate, max_ply, "round_end.rank[0]"
-        )
-        establishing = max(
-            accepted_by_round[round_number].values(), key=lambda event: event["raw"]
-        )
-        if top_raw != establishing["raw"]:
-            raise SynthesisError("rank[0].raw differs from the accepted attempts")
-        if "cp" in establishing and top_cp != establishing["cp"]:
-            raise SynthesisError("rank[0].cp differs from the accepted attempts")
-        if "wdl" in establishing and list(top_wdl) != list(establishing["wdl"]):
-            raise SynthesisError("rank[0].wdl differs from the accepted attempts")
 
     # Every candidate and frontier belongs to an attempt of its round.
     for event in events:
@@ -1768,14 +1757,6 @@ def mate_distance_moves(raw, value_mate, max_ply):
     return -(distance // 2)
 
 
-def _token_mate(token):
-    if token >= MATE_LOSS:
-        return -(token - MATE_LOSS)
-    if token >= MATE_WIN:
-        return token - MATE_WIN
-    return None
-
-
 def _thought_token(raw, wdl, ply, value_mate, max_ply):
     if wdl is not None:
         scalar = (wdl[0] - wdl[2]) / 1000
@@ -1794,52 +1775,11 @@ def _final_parameters(raw, wdl, value_mate, max_ply):
     return {"mate": abs(moves), "win": moves > 0}
 
 
-class Boundary(NamedTuple):
-    tool_end: int
-    no_tool_end: int
-    best: int
-    value: int
-    basis: int
-
-
-@dataclass(frozen=True)
-class CandidateAudit:
-    round: int
-    move: str
-    raw: int
-    wdl: tuple | None
-    mate: int | None
-    value_token: int
-    order: int
-    draw: bool
-
-
-@dataclass(frozen=True)
-class RoundAudit:
-    round: int
-    depth: int
-    move: str
-    raw: int
-    wdl: tuple | None
-    mate: int | None
-    value_token: int
-    pv: tuple
-    candidates: tuple
-    refutations: int
-
-
 @dataclass(frozen=True)
 class PresentationRow:
-    presentation: str
     tokens: tuple
-    roles: tuple
-    boundaries: tuple
-    rounds: int
-    thinking_tokens: int
     final_move: str
-    final_value_bin: int
     mate_distance: int | None
-    claim_draw: bool
     trace_text: str
 
 
@@ -1847,8 +1787,9 @@ class PresentationRow:
 class SynthesizedRoot:
     root: dict
     rows: dict
-    round_audits: tuple
-    stats: dict
+    teacher_width: int
+    depth: int
+    final_value: float | None
 
 
 def _move_token(uci, mirrored):
@@ -1917,59 +1858,6 @@ def _frontier_for(sidecar, round_number, attempt, path):
     return sidecar._frontiers_by_path.get((round_number, attempt, path))
 
 
-class _RootState:
-    """The champion visible at a truncation boundary."""
-
-    def __init__(self, mirrored, teacher_width):
-        self.mirrored = mirrored
-        self.teacher_width = teacher_width
-        self.round = 0
-        self.current_round = {}
-        self.round_trace = {}
-        self.round_count = 0
-        self.previous = None
-        self.current = None
-
-    def begin_round(self, round_number):
-        self.round = round_number
-        self.current_round = {}
-        self.round_trace = {}
-        self.round_count = 0
-        self.current = self.previous
-
-    def record_exact(self, move, raw, token):
-        trace = self.round_trace.get(move)
-        if trace is None:
-            self.round_count += 1
-            trace = self.round_count
-            self.round_trace[move] = trace
-        self.current_round[move] = (raw, token, trace)
-        # First to arrive defends the maximum: later equal values do not
-        # replace the current champion, and only a strict gain does.
-        best_move, best = max(
-            self.current_round.items(),
-            key=lambda item: (item[1][0], -item[1][2]),
-        )
-        self.current = (_move_token(best_move, self.mirrored), best[1], best[0])
-
-    def finish_round(self, move, raw, token):
-        # The round-end root evaluation refreshes the visible value even when
-        # the champion move keeps its place on an equal raw score.
-        best = (
-            _move_token(move, self.mirrored)
-            if self.current is None or raw > self.current[2]
-            else self.current[0]
-        )
-        self.previous = (best, token, raw)
-        self.current = self.previous
-
-    def snapshot(self):
-        if self.current is None:
-            return -1, -1, self.round
-        best, value, _ = self.current
-        return best, value, self.round
-
-
 class _TraceBuffer:
     """Encode known synthesis operations without running the grammar checker."""
 
@@ -1977,16 +1865,15 @@ class _TraceBuffer:
         self.tracker = tracker
         self.mirrored = tracker.board.turn == rules.BLACK
         self.tokens = []
-        self.roles = []
-        self.last_was_board = False
         self.final_start = None
         self.final_move = None
         self.text_parts = []
         self.text_ends = []
         self.text_line = None
         self.round = 0
-        fen, repetition = decode_board(tracker.board_tokens())
-        self.initial_text = f"{fen} (repetition {repetition})"
+        self.initial_text = self._board_text(
+            tracker.fen(), min(tracker.repetition(), 5)
+        )
 
     def _text(self, text):
         self.text_parts.append(text)
@@ -1999,37 +1886,39 @@ class _TraceBuffer:
             return f"{'win' if win else 'loss'}:{distance}"
         return f"value:{decode_value_token(token):+.3f}"
 
-    def _emit(self, token, role):
-        self.tokens.append(token)
-        self.roles.append(role)
-        self.last_was_board = False
+    @staticmethod
+    def _board_text(fen, repetition):
+        # Match the board atoms' capped clock and implicit fullmove number.
+        fields = fen.split()
+        fields[-2:] = [str(min(int(fields[-2]), 100)), "1"]
+        return f"{' '.join(fields)} (repetition {repetition})"
 
     def depth(self):
-        self._emit(DEPTH, ROLE_CONTROL)
+        self.tokens.append(DEPTH)
         self.round += 1
         self._text(f"\nDEPTH {self.round}")
         self.text_line = "depth"
 
     def move(self, uci, san):
-        self._emit(_move_token(uci, self.mirrored), ROLE_MOVE)
+        self.tokens.append(_move_token(uci, self.mirrored))
         self._text((" " if self.text_line == "candidate" else "\n") + san)
         self.text_line = "candidate"
 
     def back(self):
-        self._emit(BACK, ROLE_CONTROL)
+        self.tokens.append(BACK)
         self._text(" BACK")
 
     def reset(self):
-        self._emit(RESET, ROLE_CONTROL)
+        self.tokens.append(RESET)
         self._text("\nRESET")
         self.text_line = "reset"
 
     def refuted(self):
-        self._emit(REFUTED, ROLE_REFUTED)
+        self.tokens.append(REFUTED)
         self._text(" REFUTED")
 
     def apply(self, token):
-        self._emit(token, ROLE_EVAL)
+        self.tokens.append(token)
         evaluation = self._evaluation_text(token)
         if self.tracker.depth:
             self._text(" " + evaluation)
@@ -2038,23 +1927,21 @@ class _TraceBuffer:
             self.text_line = "root"
 
     def board(self):
-        observation = self.tracker.board_tokens()
-        fen, _ = decode_board(observation)
+        fen = self.tracker.fen()
+        repetition = self.tracker.repetition()
+        observation = encode_board(fen, repetition)
         if self.mirrored:
             observation = TOKEN_MIRROR[observation]
-        self._emit(BOARD, ROLE_CONTROL)
+        self.tokens.append(BOARD)
         self.tokens.extend(observation)
-        self.roles.extend([ROLE_BOARD] * len(observation))
-        self.last_was_board = True
-        self._text(f" BOARD {fen} (repetition {self.tracker.repetition()})")
+        self._text(" BOARD " + self._board_text(fen, repetition))
 
     def final(self, uci):
         self.final_start = len(self.tokens)
         self.final_move = uci
-        self._emit(FINAL, ROLE_CONTROL)
-        self._emit(
-            CLAIM_DRAW if uci == CLAIM_DRAW_UCI else _move_token(uci, self.mirrored),
-            ROLE_FINAL_MOVE,
+        self.tokens.append(FINAL)
+        self.tokens.append(
+            CLAIM_DRAW if uci == CLAIM_DRAW_UCI else _move_token(uci, self.mirrored)
         )
         self.pv_board = rules.Board(self.tracker.root_fen)
         san = (
@@ -2066,20 +1953,20 @@ class _TraceBuffer:
 
     def final_evaluate(self, value=None, mate=None, win=None):
         if mate is None:
-            self._emit(VALUE + value_bin(value), ROLE_FINAL_EVAL)
+            self.tokens.append(VALUE + value_bin(value))
             self._text(" " + self._evaluation_text(self.tokens[-1]))
         else:
-            self._emit(VALUE + (VALUE_BINS - 1 if win else 0), ROLE_FINAL_EVAL)
+            self.tokens.append(VALUE + (VALUE_BINS - 1 if win else 0))
             self._text(" " + self._evaluation_text(self.tokens[-1]))
-            self._emit(mate_token(mate, win), ROLE_FINAL_EVAL)
+            self.tokens.append(mate_token(mate, win))
             self._text(" " + self._evaluation_text(self.tokens[-1]))
 
     def final_pv(self, uci):
-        self._emit(_move_token(uci, self.mirrored), ROLE_FINAL_PV)
+        self.tokens.append(_move_token(uci, self.mirrored))
         self._text(" " + self.pv_board.san_and_push(rules.Move.from_uci(uci)))
 
     def end(self):
-        self._emit(END, ROLE_CONTROL)
+        self.tokens.append(END)
         self._text(" END")
 
 
@@ -2091,68 +1978,24 @@ class _Synthesis:
         self.seed = config.seed if seed is None else seed
         self.tracker = PathTracker(sidecar.fen, int(root["repetition"]))
         self.writer = _TraceBuffer(self.tracker)
-        self.state = _RootState(self.writer.mirrored, sidecar.width)
         self.board_rng = random.Random(f"{self.seed}:{root['root_id']}:board")
-        self.boundaries = []
-        self.previous_len = 0
-        self.no_tool_len = 0
-        self.plies_since_board = 0
-        self.board_counts = {"descent": 0, "frontier": 0}
-        self.omitted = {"bound": 0, "early_refutation": 0, "root_fail_high": 0}
-        self.exact_evals = 0
-        self.refutations = 0
-        self.terminal_evals = 0
-        self.frontier_evals = 0
-        self.round_audits = []
-
-    # --- trace plumbing --- #
-
-    def _record(self):
-        length = len(self.writer.tokens)
-        delta = length - self.previous_len
-        if not self.writer.last_was_board:
-            self.no_tool_len += delta
-        best, value, basis = self.state.snapshot()
-        self.boundaries.append(Boundary(length, self.no_tool_len, best, value, basis))
-        self.previous_len = length
 
     def _write_move(self, move, spine=True):
         san = self.tracker.push_legal(move)
         self.writer.move(move, san)
-        self._record()
         if not spine:
             return
-        self.plies_since_board += 1
         if self.board_rng.random() < self.config.synthesis.board_descent_hazard:
             self.writer.board()
-            self.board_counts["descent"] += 1
-            self.plies_since_board = 0
-            self._record()
 
     def _write_eval(self, token):
         self.writer.apply(token)
-        self._record()
 
     # --- candidate narration --- #
 
-    def _record_root_candidate(self, round_number, candidate, token, draw=False):
-        if candidate.parent != ():
-            return
-        raw = -candidate.exact["raw"]
-        self.state.record_exact(candidate.move, raw, token)
-        wdl = None if draw else candidate.exact.get("wdl")
-        self._recorded_root_candidates.append(
-            CandidateAudit(
-                round_number,
-                candidate.move,
-                raw,
-                None if wdl is None else (wdl[2], wdl[1], wdl[0]),
-                None if draw else _token_mate(token),
-                token,
-                candidate.order,
-                draw,
-            )
-        )
+    def _record_root_candidate(self, candidate):
+        if candidate.parent == ():
+            self.root_scores[candidate.move] = -candidate.exact["raw"]
 
     def _write_exact_child(self, round_number, attempt, candidate, groups):
         depth = candidate.exact["depth"]
@@ -2173,19 +2016,18 @@ class _Synthesis:
                     )
                 token = mate_token(0, len(child_path) % 2 == 1)
             else:
-                # A draw is a rule verdict, not an engine score. Deeper nodes
-                # return VALUE_DRAW with the +-1 tie-break, but qsearch does
-                # not detect stalemate, so a depth-zero stalemate leaf carries
-                # its static evaluation instead.
-                if depth > 0 and abs(raw) > 1:
-                    raise SynthesisError(
-                        "a non-leaf rule draw child has a non-draw score"
-                    )
+                # A draw is a rule verdict, not an engine score: the written
+                # value is the tracker's verdict, whatever the engine scored.
+                # The tracker's repetition key uses only legally playable
+                # en-passant squares (FIDE position identity), while the
+                # engine's Zobrist key also distinguishes positions whose
+                # en-passant capture is merely pseudo-legal (for example when
+                # the capturing pawn is pinned). A child can therefore be a
+                # repetition draw to the tracker while the engine searched it
+                # on and recorded an arbitrary score; no engine-score check
+                # applies here.
                 token = VALUE + value_bin(0.0)
-            self.terminal_evals += 1
-            self._record_root_candidate(
-                round_number, candidate, token, draw=terminal != "mate"
-            )
+            self._record_root_candidate(candidate)
             self._write_eval(token)
             return
         if depth <= 0:
@@ -2200,8 +2042,6 @@ class _Synthesis:
                 raise SynthesisError("frontier wdl differs from its candidate")
             if self.board_rng.random() < self.config.synthesis.board_frontier_p:
                 self.writer.board()
-                self.board_counts["frontier"] += 1
-                self._record()
             token = _thought_token(
                 frontier["raw"],
                 frontier.get("wdl"),
@@ -2209,8 +2049,7 @@ class _Synthesis:
                 self.sidecar.value_mate,
                 self.sidecar.max_ply,
             )
-            self.frontier_evals += 1
-            self._record_root_candidate(round_number, candidate, token)
+            self._record_root_candidate(candidate)
             self._write_eval(token)
             return
         children = groups.get(child_path, [])
@@ -2223,8 +2062,7 @@ class _Synthesis:
             self.sidecar.value_mate,
             self.sidecar.max_ply,
         )
-        self.exact_evals += 1
-        self._record_root_candidate(round_number, candidate, token)
+        self._record_root_candidate(candidate)
         self._write_eval(token)
 
     def _write_children(self, round_number, attempt, parent, candidates, groups):
@@ -2240,26 +2078,19 @@ class _Synthesis:
                 else:
                     self.writer.back()
                     self.tracker.back()
-                self._record()
                 continue
             if candidate.refuted is not None:
                 if exact_written < needed:
-                    self.omitted["early_refutation"] += 1
                     continue
                 self._write_move(candidate.move, spine=False)
                 self.writer.refuted()
-                self.refutations += 1
-                self.current_refutations += 1
-                self._record()
                 if parent == ():
                     self.writer.reset()
                     self.tracker.reset()
                 else:
                     self.writer.back()
                     self.tracker.back()
-                self._record()
                 continue
-            self.omitted["bound"] += 1
 
     def _write_wide_round(self, round_number):
         attempts = [
@@ -2286,7 +2117,6 @@ class _Synthesis:
                 self._write_exact_child(round_number, attempt, candidate, groups)
                 self.writer.reset()
                 self.tracker.reset()
-                self._record()
         # Refutations come after all W exact values, and the only evidence is
         # a null-window fail-low in the last line's accepted pass. Its window
         # is that line's best-so-far at the moment the statement is written,
@@ -2298,84 +2128,54 @@ class _Synthesis:
             if candidate.move in last_exact:
                 continue
             if candidate.refuted is None:
-                self.omitted["bound"] += 1
                 continue
             self._write_move(candidate.move, spine=False)
             self.writer.refuted()
-            self.refutations += 1
-            self.current_refutations += 1
-            self._record()
             self.writer.reset()
             self.tracker.reset()
-            self._record()
 
     def synthesize(self):
-        self._recorded_root_candidates = []
-        for round_start, round_end in zip(
-            self.sidecar.round_starts, self.sidecar.round_ends
-        ):
-            round_number = round_start["round"]
+        if self.root.get("presentation") != "zero":
+            self._write_thought()
+        self._write_final()
+        return self._present()
+
+    def _write_thought(self):
+        for round_end in self.sidecar.round_ends:
+            round_number = round_end["round"]
             self.writer.depth()
-            self.state.begin_round(round_number)
-            self.plies_since_board = 0
-            self.current_refutations = 0
-            self._record()
-            self._recorded_root_candidates = []
+            self.root_scores = {}
             if self.sidecar.width == 1:
-                groups = _candidate_groups(
-                    self.sidecar, round_number, round_end["attempt"]
-                )
+                attempt = round_end["attempt"]
+                groups = _candidate_groups(self.sidecar, round_number, attempt)
                 self._write_children(
-                    round_number,
-                    round_end["attempt"],
-                    (),
-                    groups.get((), []),
-                    groups,
+                    round_number, attempt, (), groups.get((), []), groups
                 )
             else:
                 self._write_wide_round(round_number)
             top = round_end["rank"][0]
-            for entry in round_end["rank"]:
-                if entry["move"] not in self.state.current_round:
-                    raise SynthesisError(
-                        "a rank entry has no written exact root candidate"
-                    )
-            # The engine's rank is the authoritative order (docs/data.md).
-            # Equal root values are possible, and the engine breaks the tie with
-            # a previous-iteration score that the trace does not carry, so the
-            # written candidates can only be required to agree on values: the
-            # champion is a written maximum, and nothing written exceeds it.
-            if self.state.current_round[top["move"]][0] != top["raw"]:
+            if any(
+                entry["move"] not in self.root_scores for entry in round_end["rank"]
+            ):
+                raise SynthesisError("a rank entry has no written exact root candidate")
+            if self.root_scores[top["move"]] != top["raw"]:
                 raise SynthesisError(
                     "the written value of the round champion differs from the rank"
                 )
-            written_max = max(value[0] for value in self.state.current_round.values())
-            if written_max > top["raw"]:
-                raise SynthesisError(
-                    "a written root candidate exceeds the round champion"
-                )
-            raw, wdl = top["raw"], top.get("wdl")
-            token = _thought_token(
-                raw, wdl, 0, self.sidecar.value_mate, self.sidecar.max_ply
-            )
-            self.state.finish_round(top["move"], raw, token)
-            self._write_eval(token)
-            self.round_audits.append(
-                RoundAudit(
-                    round_number,
-                    round_end["depth"],
-                    top["move"],
-                    raw,
-                    None if wdl is None else tuple(wdl),
-                    None if wdl is not None else _token_mate(token),
-                    token,
-                    tuple(top["pv"]),
-                    tuple(self._recorded_root_candidates),
-                    self.current_refutations,
+            # The engine's rank, not the written values, names the round
+            # champion: with Syzygy tablebases active, the reported move order
+            # follows TB rank rather than raw, so a written candidate may
+            # carry a better raw than rank[0]. The round evaluation still
+            # reports the engine's champion value.
+            self._write_eval(
+                _thought_token(
+                    top["raw"],
+                    top.get("wdl"),
+                    0,
+                    self.sidecar.value_mate,
+                    self.sidecar.max_ply,
                 )
             )
-        self._write_final()
-        return self._present()
 
     def _write_final(self):
         top = self.sidecar.round_ends[-1]["rank"][0]
@@ -2409,19 +2209,11 @@ class _Synthesis:
                         f"the deepest principal variation is not writable: {move}"
                     ) from error
         self.writer.end()
-        self._final_top = top
-        self._claim = claim
 
     def _present(self):
         tokens = tuple(int(token) for token in self.writer.tokens)
-        roles = tuple(int(role) for role in self.writer.roles)
         suffix_start = self.writer.final_start
         suffix_tokens = tokens[suffix_start:]
-        suffix_roles = roles[suffix_start:]
-        if suffix_tokens[0] != FINAL:
-            raise SynthesisError("the label suffix does not start with FINAL")
-        final_move = self.writer.final_move
-        value_token = suffix_tokens[2]
         mate_distance = None
         if 3 < len(suffix_tokens) and MATE_WIN <= suffix_tokens[3] < PAD:
             mate_token_id = suffix_tokens[3]
@@ -2431,7 +2223,8 @@ class _Synthesis:
                 else mate_token_id - MATE_WIN
             )
         rows = {}
-        suffix_text_start = bisect_right(self.writer.text_ends, suffix_start)
+        text_ends = self.writer.text_ends
+        suffix_text_start = bisect_right(text_ends, suffix_start)
         suffix_text = "".join(self.writer.text_parts[suffix_text_start:])
         presentations = (
             (self.root["presentation"],)
@@ -2441,10 +2234,8 @@ class _Synthesis:
         for presentation in presentations:
             if presentation == "zero":
                 cut = 0
-                boundaries = ()
             elif presentation == "full":
                 cut = suffix_start
-                boundaries = tuple(self.boundaries)
             elif presentation == "random":
                 random_rng = random.Random(f"{self.seed}:{self.root['root_id']}:random")
                 low = math.ceil(
@@ -2456,86 +2247,25 @@ class _Synthesis:
                 low = max(1, min(low, suffix_start))
                 high = max(low, min(high, suffix_start))
                 target = random_rng.randint(low, high)
-                index = next(
-                    (
-                        position
-                        for position, boundary in enumerate(self.boundaries)
-                        if boundary.tool_end >= target
-                    ),
-                    len(self.boundaries) - 1,
-                )
-                cut = self.boundaries[index].tool_end
-                boundaries = tuple(self.boundaries[: index + 1])
+                cut = text_ends[bisect_left(text_ends, target)]
             else:
                 raise AssertionError(presentation)
-            prefix = tokens[:cut]
             rows[presentation] = PresentationRow(
-                presentation,
-                prefix + suffix_tokens,
-                roles[:cut] + suffix_roles,
-                boundaries,
-                sum(1 for token in prefix if token == DEPTH),
-                cut,
-                final_move,
-                value_token - VALUE,
+                tokens[:cut] + suffix_tokens,
+                self.writer.final_move,
                 mate_distance,
-                final_move == CLAIM_DRAW_UCI,
                 self.writer.initial_text
-                + "".join(
-                    self.writer.text_parts[: bisect_right(self.writer.text_ends, cut)]
-                )
+                + "".join(self.writer.text_parts[: bisect_right(text_ends, cut)])
                 + suffix_text,
             )
-        stats = self._stats()
-        return SynthesizedRoot(self.root, rows, tuple(self.round_audits), stats)
-
-    def _stats(self):
-        audits = self.round_audits
-        champions = [audit.move for audit in audits]
-        changes = [
-            index
-            for index in range(1, len(champions))
-            if champions[index] != champions[index - 1]
-        ]
-        last_change = (changes[-1] + 1) if changes else 1
-        root_values = [
-            None if audit.wdl is None else (audit.wdl[0] - audit.wdl[2]) / 1000
-            for audit in audits
-        ]
-        all_draw = all(
-            audit.wdl is not None and audit.wdl == (0, 1000, 0) and audit.mate is None
-            for audit in audits
+        wdl = self.sidecar.round_ends[-1]["rank"][0].get("wdl")
+        return SynthesizedRoot(
+            self.root,
+            rows,
+            self.sidecar.configured_width,
+            self.sidecar.depth,
+            None if wdl is None else (wdl[0] - wdl[2]) / 1000,
         )
-        return {
-            "rounds": len(audits),
-            "depth": audits[-1].depth,
-            "teacher_width": self.sidecar.configured_width,
-            "champions": champions,
-            "overturned_rounds": len(changes),
-            "overturn_rate": len(changes) / max(len(audits) - 1, 1),
-            "last_change_round": last_change,
-            "converged_depth": audits[last_change - 1].depth,
-            "stable_tail_rounds": len(audits) - last_change,
-            "first_round_matches_final": champions[0] == champions[-1],
-            "refutations": self.refutations,
-            "refutations_per_round": [audit.refutations for audit in audits],
-            "root_values": root_values,
-            "root_mates": [audit.mate for audit in audits],
-            "all_draw": all_draw,
-            "claim_draw": self._claim,
-            "claimable": self.tracker.root_repetition >= 3
-            or rules.Board(self.sidecar.fen).halfmove_clock >= 100,
-            "thinking_tokens": self.writer.final_start,
-            "total_tokens": len(self.writer.tokens),
-            "board_descent": self.board_counts["descent"],
-            "board_frontier": self.board_counts["frontier"],
-            "exact_evals": self.exact_evals,
-            "terminal_evals": self.terminal_evals,
-            "frontier_evals": self.frontier_evals,
-            "omitted_bound": self.omitted["bound"],
-            "omitted_early_refutation": self.omitted["early_refutation"],
-            "omitted_root_fail_high": self.omitted["root_fail_high"],
-        }
 
 
 def validate_root(root, sidecar):
@@ -2571,6 +2301,10 @@ def validate_root(root, sidecar):
 def synthesize_root(sidecar, root, config, seed=None):
     """Synthesize the assigned presentation, or all for an unassigned diagnostic root."""
     validate_root(root, sidecar)
+    return _synthesize_validated_root(sidecar, root, config, seed)
+
+
+def _synthesize_validated_root(sidecar, root, config, seed=None):
     if sidecar.search_start["depth"] != sidecar.round_ends[-1]["depth"]:
         raise SynthesisError("the recorded search did not complete its requested depth")
     return _Synthesis(sidecar, root, config, seed).synthesize()

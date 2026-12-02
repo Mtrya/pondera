@@ -21,7 +21,7 @@ class DepthRead(nn.Module):
 
     def forward(self, residual, sources):
         query = (self.query * self.key_gain).float().unsqueeze(0)
-        if self.training and query.device.type == "npu" and len(sources) <= 6:
+        if self.training and self.internals is None and query.device.type == "npu":
             from pondera.models._depth_read_triton import depth_read
 
             # The group increments telescope to the residual. Scaling the mean by

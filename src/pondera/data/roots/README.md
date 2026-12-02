@@ -2,6 +2,8 @@
 
 `prepare` reads the configured Elite PGN archive and puzzle prefix. Supply local inputs with `--input SOURCE=PATH`, or let the command retrieve and cache the configured sources. An omitted source table leaves that source out. `limit_games` bounds Elite replay for fixture runs. `[sources.puzzles].prefix_fraction` selects the floor of its fraction of the total raw Parquet row count, in sorted filename and stored row order. A locally supplied puzzle file retains the complete puzzle row and records a null Hub revision.
 
+Use `prepare --stage-only --cache PATH` on a connected host to cache the verified archive and pinned puzzle files. Keep the cache's inventory and symlinks when copying it. `prepare --offline --cache PATH --output PATH` checks the staged files and retains the configured source provenance.
+
 | File | Responsibility |
 |---|---|
 | `__init__.py` | Provision inputs, run both readers, and publish the combined pool. |

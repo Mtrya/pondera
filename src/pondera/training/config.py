@@ -26,6 +26,9 @@ class TrainConfig:
     max_document_tokens: int | None = None
     updates: int | None = None
     val_every: int = 10
+    probe_think_every: int = 500
+    probe_think_puzzles: int = 64
+    probe_reasoning_tokens: int = 2048
     checkpoint_every: int = 50
     checkpoint_keep_last: int = 3
     seed: int = 640
@@ -39,6 +42,8 @@ class TrainConfig:
     def validate(self):
         _integer("training", "max_pack_tokens", self.max_pack_tokens, 1)
         _integer("training", "packs_per_update", self.packs_per_update, 1)
+        _integer("training", "probe_think_puzzles", self.probe_think_puzzles, 1)
+        _integer("training", "checkpoint_keep_last", self.checkpoint_keep_last, 1)
         if type(self.activation_checkpointing) is not bool:
             raise ValueError("[training] activation_checkpointing must be a boolean")
         if self.optimizer not in ("hyperball", "muon"):
@@ -58,22 +63,20 @@ class TrainConfig:
             "max_presented_documents",
             "max_document_tokens",
             "updates",
-            "val_every",
-            "checkpoint_every",
-            "checkpoint_keep_last",
-            "seed",
-            "init_seed",
         ):
             value = getattr(self, name)
             if value is not None:
-                _integer(
-                    "training",
-                    name,
-                    value,
-                    0
-                    if name in {"val_every", "checkpoint_every", "seed", "init_seed"}
-                    else 1,
-                )
+                _integer("training", name, value, 1)
+        for name in (
+            "val_every",
+            "probe_think_every",
+            "probe_reasoning_tokens",
+            "checkpoint_every",
+            "seed",
+        ):
+            _integer("training", name, getattr(self, name), 0)
+        if self.init_seed is not None:
+            _integer("training", "init_seed", self.init_seed, 0)
         for name in ("muon_lr", "adamw_lr", "adamw_weight_decay", "presentations"):
             value = getattr(self, name)
             if (

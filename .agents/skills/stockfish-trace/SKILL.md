@@ -126,7 +126,7 @@ Event payloads (in addition to `schema`, `seq`, `type`):
    - At most one `frontier` per `(round, attempt, path)`, and its `raw`, `cp`, `wdl`, and `bound` must match a `first` or `promote` candidate at the same `(round, attempt, path)`.
 8. **`round_end`**:
    `{"round": <d>, "depth": <d>, "attempt": <total_attempts_in_round>, "rank": [{"move": "<uci>", "raw": <int>, ["cp": <int>, "wdl": [w,d,l],] "pv": ["<uci>", ...]}, ...], "counters": {"best_move_changes": <int>, "seldepth": <int>, "nodes": <nodes_since_search_start>}}`
-   - `len(rank) == effective_width`, sorted in non-increasing order of `raw`.
+   - `len(rank) == effective_width`, and `rank` follows engine root order. With Syzygy tablebases active, Stockfish groups root moves by tablebase rank before score, so `raw` need not be non-increasing.
    - Every rank entry must match an establishing `first`/`promote` root candidate (`ply == 1`, `bound == "exact"`, `candidate.raw == -entry.raw`, `candidate.pv == entry.pv`) from an accepted attempt of that round.
 9. **`search_end`**:
    `{"bestmove": "<uci>"|null, "ponder": "<uci>"|null, "nodes": <uint>, "seldepth": <int>, "depth": <deepest_completed_depth>}`

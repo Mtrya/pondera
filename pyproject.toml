@@ -13,12 +13,12 @@ dependencies = [
     "numpy>=2.4.2",
     "orjson>=3.13,<4",
     "pyarrow>=26,<27",
-    "swanlab>=0.7.10",
-    "torch>=2.10.0",
+    "swanlab>=0.10.6,<0.11",
+    "torch>=2.10.0,<2.11",
 ]
 
 [dependency-groups]
-dev = ["ruff>=0.15.0", "import-linter>=2.0"]
+dev = ["pytest>=8", "ruff>=0.15.0", "import-linter>=2.0"]
 
 [project.optional-dependencies]
 cuda = ["fla-core[cuda]>=0.6.0"]
@@ -53,10 +53,10 @@ source_modules = ["pondera.models"]
 forbidden_modules = ["pondera.data", "pondera.training", "pondera.inference", "pondera.evaluation"]
 
 [[tool.importlinter.contracts]]
-name = "Training is separate from inference and evaluation"
+name = "Training is separate from evaluation"
 type = "forbidden"
 source_modules = ["pondera.training"]
-forbidden_modules = ["pondera.inference", "pondera.evaluation"]
+forbidden_modules = ["pondera.evaluation"]
 
 [[tool.importlinter.contracts]]
 name = "Inference does not import training or evaluation"

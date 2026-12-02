@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -54,11 +55,15 @@ class PuzzleTests(unittest.TestCase):
         path = self.root / "data.toml"
         text = trace_config_text(width=1, depth=3, presentations={"full": 1.0})
         begin, end = text.index("[sources.elite]"), text.index("[sources.puzzles]")
+        text = re.sub(
+            r"(?m)^prefix_fraction = .*",
+            f"prefix_fraction = {fraction}",
+            text[:begin] + text[end:],
+        )
         path.write_text(
-            (text[:begin] + text[end:])
-            .replace("validation_count = 2000", "validation_count = 0")
-            .replace("prefix_fraction = 1.0", f"prefix_fraction = {fraction}")
-            .replace("workers = 8", "workers = 1")
+            text.replace("validation_count = 2000", "validation_count = 0").replace(
+                "workers = 8", "workers = 1"
+            )
         )
         return path
 
@@ -102,6 +107,75 @@ class PuzzleTests(unittest.TestCase):
         evaluated = select_rows(output, puzzle=False, seed=640, limit=2)
         self.assertEqual(
             {key for key, _ in evaluated}, {row["root_id"] for row in roots}
+        )
+
+    def stage_puzzles(self, config, rows):
+        source = config.sources[0]
+        cache = self.root / "cache" / source.name
+        snapshot = (
+            cache
+            / ("datasets--" + source.repo_id.replace("/", "--"))
+            / "snapshots"
+            / source.revision
+        )
+        name = "data/puzzles.parquet"
+        parquet = self.parquet(rows, snapshot / name)
+        (cache / f"{source.revision}.parquet.json").write_text(
+            json.dumps(
+                {
+                    "repo_id": source.repo_id,
+                    "revision": source.revision,
+                    "files": {name: hashlib.sha256(parquet.read_bytes()).hexdigest()},
+                }
+            )
+        )
+        return cache.parent, parquet
+
+    def test_offline_preparation_checks_the_staged_revision_and_bytes(self):
+        config = load_config(self.config())
+        cache, parquet = self.stage_puzzles(config, self.rows[:2])
+        source = config.sources[0]
+        destination = self.root / "offline-verified"
+        prepare_pool(config, destination, cache=cache, offline=True)
+        roots = list(RootPool(destination).iter_range())
+        self.assertEqual(len(roots), 2)
+        self.assertEqual(
+            {root["source"]["revision"] for root in roots}, {source.revision}
+        )
+        with parquet.open("ab") as handle:
+            handle.write(b"corruption")
+        rejected = self.root / "offline-rejected"
+        with self.assertRaises(CorpusError):
+            prepare_pool(config, rejected, cache=cache, offline=True)
+        self.assertFalse(rejected.exists())
+
+    def test_offline_probe_export_reads_the_staged_source_cache(self):
+        config = self.config(fraction=0.5)
+        cache, _ = self.stage_puzzles(load_config(config), self.rows[:2])
+        output = self.root / "probe.jsonl"
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pondera.data",
+                "probe-puzzles",
+                "--config",
+                str(config),
+                "--offline",
+                "--cache",
+                str(cache),
+                "--count",
+                "1",
+                "--output",
+                str(output),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            [json.loads(line)["PuzzleId"] for line in output.read_text().splitlines()],
+            ["0000D"],
         )
 
     def test_prefix_dedup_and_validation_are_stable_across_batches_and_workers(self):

@@ -256,6 +256,9 @@ class RootPoolTests(unittest.TestCase):
         self.assertEqual(downloaded.read_bytes(), contents)
         archive.unlink()
         self.assertEqual(ensure_archive(cache, verified), downloaded)
+        downloaded.write_bytes(b"corrupt cached archive")
+        with self.assertRaises(CorpusError):
+            ensure_archive(cache, verified, offline=True)
 
     def test_source_cache_and_pool_can_use_the_default_source_name(self):
         archive = FIXTURES / "ties.pgn"

@@ -149,6 +149,18 @@ class CountingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             count_candidates([[1, 2]], forbidden=(CHESS_VOCAB_SIZE,))
 
+    def test_atom_range_is_checked_before_narrowing(self):
+        stream = np.array([1, 2**32 + 1], dtype=np.int64)
+        with self.assertRaises(ValueError):
+            count_candidates([stream], min_count=1)
+        with self.assertRaises(ValueError):
+            encode(stream, MergeDictionary())
+
+    def test_masked_array_cannot_hide_an_out_of_range_atom(self):
+        stream = np.ma.array([1, MERGE_ID_BASE], mask=[False, True], dtype=np.int32)
+        with self.assertRaises(ValueError):
+            encode(stream, MergeDictionary())
+
     def test_chunked_and_parallel_counting_match_single_chunk(self):
         rows = release_rows()
         reference = count_candidates(rows, min_count=2, per_length_limit=64)

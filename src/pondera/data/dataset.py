@@ -1,6 +1,7 @@
 """Ragged Parquet trace storage shared by HF and local dataset pipelines."""
 
 import json
+import os
 from pathlib import Path
 from uuid import uuid4
 
@@ -10,10 +11,9 @@ import pyarrow.parquet as pq
 
 from pondera.chess.vocabulary import CHESS_VOCAB_SIZE
 
-DATA_FORMAT_VERSION = 12
+DATA_FORMAT_VERSION = 13
+READABLE_DATA_FORMATS = (12, DATA_FORMAT_VERSION)
 TRACE_ARRAYS = ("trace_atom_ids", "trace_atom_count")
-STATE_ARRAYS = ("state_best", "state_value")
-DATA_ARRAYS = (*TRACE_ARRAYS, *STATE_ARRAYS, "state_count")
 HF_SCHEMA = pa.schema(
     [
         ("fen", pa.string()),
@@ -35,8 +35,6 @@ LOCAL_ONLY_SCHEMA = pa.schema(
         ("split", pa.string()),
         ("trace_atom_ids", pa.list_(pa.int32())),
         ("trace_atom_count", pa.int32()),
-        ("state_best", pa.list_(pa.int32())),
-        ("state_value", pa.list_(pa.int32())),
     ]
 )
 TRACE_SCHEMA = pa.schema([*HF_SCHEMA, *LOCAL_ONLY_SCHEMA])
@@ -49,13 +47,16 @@ ROOT_COLUMNS = [
 ]
 
 
-def write_manifest(path, payload):
+def write_manifest(path, payload, *, durable=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
     try:
         with temporary.open("w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=2, sort_keys=True)
+            if durable:
+                handle.flush()
+                os.fsync(handle.fileno())
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -81,7 +82,7 @@ def read_release(directory):
 
 
 def parquet_sources(directory, manifest=None):
-    """Yield (path, row count, split) in release or split-file order."""
+    """Yield (path, expected rows or None, split) in release or split-file order."""
     directory = Path(directory)
     manifest = read_release(directory) if manifest is None else manifest
     if manifest:
@@ -89,7 +90,10 @@ def parquet_sources(directory, manifest=None):
             path = directory / shard["path"]
             if path.suffix != ".parquet":
                 path /= "data.parquet"
-            yield path, shard["rows"], shard.get("split")
+            rows = shard["rows"]
+            if type(rows) is not int or rows < 0:
+                raise ValueError(f"Invalid shard row count in the release: {path}")
+            yield path, rows, shard.get("split")
         return
     root = directory / "data" if (directory / "data").is_dir() else directory
     paths = [root] if root.is_file() else sorted(root.glob("*.parquet"))
@@ -99,7 +103,7 @@ def parquet_sources(directory, manifest=None):
     for path in paths:
         yield (
             path,
-            pq.ParquetFile(path).metadata.num_rows,
+            None,
             splits.get(path.stem.split("-")[0]),
         )
 
@@ -123,7 +127,7 @@ def write_trace_rows(directory, rows):
         directory / "data.parquet",
         compression="zstd",
         compression_level=3,
-        row_group_size=64,
+        row_group_size=1024,
         use_dictionary=["presentation", "turn", "split", "final_move"],
     )
 
@@ -159,31 +163,23 @@ class RaggedArray:
         return np.diff(self.offsets)
 
 
-def _arrays_from_table(table, names):
-    result = {}
-    for name in names:
-        if name == "trace_atom_count":
-            result[name] = table[name].to_numpy()
-            continue
-        column = "state_best" if name == "state_count" else name
-        array = RaggedArray(table[column])
-        result[name] = array.lengths if name == "state_count" else array
-    return result
+def _arrays_from_table(table):
+    return {
+        "trace_atom_ids": RaggedArray(table["trace_atom_ids"]),
+        "trace_atom_count": table["trace_atom_count"].to_numpy(),
+    }
 
 
-def load_trace_arrays(directory, names=TRACE_ARRAYS):
-    columns = list(
-        dict.fromkeys("state_best" if name == "state_count" else name for name in names)
-    )
+def load_trace_arrays(directory):
     table = pq.read_table(
-        Path(directory) / "data.parquet", columns=columns, use_threads=False
+        Path(directory) / "data.parquet", columns=list(TRACE_ARRAYS), use_threads=False
     )
-    return _arrays_from_table(table, names)
+    return _arrays_from_table(table)
 
 
 def open_trace_shard(path, expected_rows, columns):
     file = pq.ParquetFile(path)
-    if file.metadata.num_rows != expected_rows:
+    if expected_rows is not None and file.metadata.num_rows != expected_rows:
         raise ValueError(f"Shard row count differs from its release: {path}")
     schema = file.schema_arrow
     for name in (*TRACE_ARRAYS, *columns):
@@ -198,7 +194,7 @@ def iter_atom_batches(file, columns, batch_size):
     for batch in file.iter_batches(
         columns=[*columns, *TRACE_ARRAYS], batch_size=batch_size, use_threads=False
     ):
-        arrays = _arrays_from_table(batch, TRACE_ARRAYS)
+        arrays = _arrays_from_table(batch)
         validate_trace_arrays(arrays, batch.num_rows)
         yield batch.select(columns).to_pylist(), arrays["trace_atom_ids"]
 
@@ -218,8 +214,10 @@ def validate_trace_arrays(arrays, rows=None):
     trace = arrays.get("trace_atom_ids")
     if trace is not None and np.any(trace.lengths < 1):
         raise ValueError("Trace rows cannot be empty")
-    if trace is not None and np.any(
-        (trace.values < 0) | (trace.values >= CHESS_VOCAB_SIZE)
+    if (
+        trace is not None
+        and trace.values.size
+        and (trace.values.min() < 0 or trace.values.max() >= CHESS_VOCAB_SIZE)
     ):
         raise ValueError("Local trace arrays must contain base atom IDs")
     lengths = arrays.get("trace_atom_count")
@@ -229,12 +227,3 @@ def validate_trace_arrays(arrays, rows=None):
         and not np.array_equal(lengths, trace.lengths)
     ):
         raise ValueError("Trace lengths do not match their examples")
-    best = arrays.get("state_best")
-    for name in STATE_ARRAYS:
-        array = arrays.get(name)
-        if (
-            array is not None
-            and best is not None
-            and not np.array_equal(array.lengths, best.lengths)
-        ):
-            raise ValueError(f"Truncation-state array {name} has inconsistent lengths")

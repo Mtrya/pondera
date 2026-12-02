@@ -16,7 +16,9 @@ import numpy as np
 import swanlab
 import torch
 import torch.distributed as dist
-from swanlab.toolkit.callback import SwanKitCallback
+import yaml
+from swanlab import Callback
+from swanlab.sdk.internal.context.components.callbacker import global_callbacker
 from test_release import CASES, build_run
 
 from pondera.chess.merge import MergeDictionary
@@ -45,6 +47,14 @@ MODEL = dict(
 )
 
 
+def _stdout_records(stdout):
+    return [
+        json.loads(line)
+        for line in stdout.splitlines()
+        if line.startswith('{"update": ')
+    ]
+
+
 def _ddp_worker(rank, store, packed, model_config, output, config, runs):
     dist.init_process_group(
         "gloo",
@@ -61,7 +71,7 @@ def _ddp_worker(rank, store, packed, model_config, output, config, runs):
             model = PonderaModel(**model_config)
             config.updates = updates
             config.checkpoint_every = 1
-            train(
+            result = train(
                 model,
                 model_config,
                 packed,
@@ -73,6 +83,10 @@ def _ddp_worker(rank, store, packed, model_config, output, config, runs):
                 validation_internals=True,
                 validation_document_steps=(1, 2),
             )
+            if rank == 0:
+                (output / name / "result.json").write_text(
+                    json.dumps(result["history"])
+                )
     finally:
         dist.destroy_process_group()
 
@@ -296,7 +310,8 @@ checkpoint_keep_last = 2
             self.assertEqual(states[init_seed]["train_config"]["init_seed"], init_seed)
 
         self.assertEqual(
-            states[None]["document_indices"], states[0]["document_indices"]
+            states[None]["document_indices_sha256"],
+            states[0]["document_indices_sha256"],
         )
         name = "token_embedding.weight"
         reference = states[None]["model_state_dict"][name]
@@ -308,14 +323,20 @@ checkpoint_keep_last = 2
         full = self.root / "full"
         partial = self.root / "partial"
         self.write_training_recipe(recipe)
-        result = self.run_training_command(recipe, full)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        result = self.run_training_command(
+        full_result = self.run_training_command(recipe, full)
+        self.assertEqual(full_result.returncode, 0, full_result.stderr)
+        partial_result = self.run_training_command(
             recipe, partial, full / "checkpoint-00000001.pth"
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(partial_result.returncode, 0, partial_result.stderr)
         expected = torch.load(full / "checkpoint.pth", weights_only=True)
         actual = torch.load(partial / "checkpoint.pth", weights_only=True)
+        self.assertEqual(actual["format_version"], 4)
+        self.assertNotIn("document_indices", actual)
+        self.assertEqual(len(actual["document_indices_sha256"]), 64)
+        self.assertEqual(
+            actual["document_indices_sha256"], expected["document_indices_sha256"]
+        )
         self.assertEqual(actual["arch"], "pondera")
         settings = tomllib.loads(recipe.read_text())["model"]
         settings["vocab_size"] = self.model_config["vocab_size"]
@@ -346,14 +367,10 @@ checkpoint_keep_last = 2
             json.loads((partial / "config.json").read_text())["train_config"],
             actual["train_config"],
         )
-        reference_history = [
-            json.loads(line)
-            for line in (full / "history.jsonl").read_text().splitlines()
-        ]
-        resumed_history = [
-            json.loads(line)
-            for line in (partial / "history.jsonl").read_text().splitlines()
-        ]
+        reference_history = _stdout_records(full_result.stdout)
+        resumed_history = _stdout_records(partial_result.stdout)
+        self.assertEqual([record["update"] for record in reference_history], [1, 2])
+        self.assertEqual([record["update"] for record in resumed_history], [2])
         self.assertEqual(
             [record["loss"] for record in resumed_history],
             [record["loss"] for record in reference_history[1:]],
@@ -369,13 +386,39 @@ checkpoint_keep_last = 2
         )
         result = self.run_training_command(recipe, partial, partial / "checkpoint.pth")
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(
-            [
-                json.loads(line)
-                for line in (partial / "history.jsonl").read_text().splitlines()
-            ],
-            resumed_history,
+
+    def test_resume_accepts_version_three_document_selection(self):
+        packed = self.root / "packed"
+        config = self.config(2)
+        config.checkpoint_every = 1
+        reference = self.root / "reference"
+        full = train(
+            self.make_model(),
+            self.model_config,
+            packed,
+            config,
+            reference,
+            track=False,
         )
+        state = torch.load(reference / "checkpoint-00000001.pth", weights_only=True)
+        state["format_version"] = 3
+        state.pop("document_indices_sha256")
+        state["document_indices"] = select_documents(
+            PackedDocuments(packed), seed=config.seed
+        ).tolist()
+        legacy = self.root / "legacy.pth"
+        torch.save(state, legacy)
+        resumed = train(
+            self.make_model(),
+            self.model_config,
+            packed,
+            config,
+            self.root / "resumed",
+            resume=legacy,
+            track=False,
+        )
+        self.assertEqual(resumed["history"][0]["loss"], full["history"][1]["loss"])
+        self.assertEqual(resumed["presented_documents"], full["presented_documents"])
 
     def test_checkpoint_retention_and_resume_from_an_older_update(self):
         config = self.config(5)
@@ -519,6 +562,14 @@ checkpoint_keep_last = 2
             torch.testing.assert_close(
                 states[0][0]["model_state_dict"][key], weight, rtol=0, atol=0
             )
+
+    def test_probe_integer_fields_reject_none(self):
+        for config in (
+            TrainConfig(probe_think_puzzles=None),
+            TrainConfig(probe_reasoning_tokens=None),
+        ):
+            with self.assertRaises(ValueError):
+                config.validate()
 
     def test_invalid_direct_schedule_fails_before_creating_outputs(self):
         for field, value in (
@@ -719,54 +770,86 @@ checkpoint_keep_last = 2
         losses = [record["loss"] for record in result["history"]]
         self.assertLess(losses[-1], losses[0])
         self.assertIn("val_loss", result["history"][-1])
-        streamed = [
-            json.loads(line)
-            for line in (self.root / "train-out" / "history.jsonl")
-            .read_text()
-            .splitlines()
-        ]
-        self.assertEqual(streamed, result["history"])
 
     def test_swanlab_offline_tracking(self):
-        events = []
-        architectures = []
+        events = {}
 
-        class Recorder(SwanKitCallback):
-            def __str__(self):
+        class Recorder(Callback):
+            @property
+            def name(self):
                 return "training-event-recorder"
 
-            def on_log(self, data, step, *args, **kwargs):
-                events.append((data.copy(), step))
-                architectures.append(swanlab.config["arch"])
+            def on_scalar_flush(self, scalar_records, *args, **kwargs):
+                for record in scalar_records:
+                    events.setdefault(record.step, {})[record.key] = record.value.number
 
         config = self.config(2)
+        model_config = dict(
+            self.model_config,
+            block_attn_res=True,
+            segments=[{"blocks": ["softmax"], "repeat": 2}],
+        )
+        model = PonderaModel(**model_config)
         previous_mode = os.environ.get("SWANLAB_MODE")
         os.environ["SWANLAB_MODE"] = "offline"
         output = self.root / "tracked"
+        recorder = Recorder()
         try:
-            swanlab.register_callbacks([Recorder()])
+            swanlab.merge_callbacks(recorder)
             result = train(
-                PonderaModel(**self.model_config),
-                self.model_config,
+                model,
+                model_config,
                 self.root / "packed",
                 config,
                 output,
                 track=True,
+                validation_internals=True,
             )
         finally:
+            global_callbacker.remove_callback(recorder.name)
             if previous_mode is None:
                 os.environ.pop("SWANLAB_MODE", None)
             else:
                 os.environ["SWANLAB_MODE"] = previous_mode
-        self.assertEqual([step for _, step in events], [1, 2])
-        self.assertEqual([data for data, _ in events], result["history"])
-        self.assertEqual(architectures, ["pondera", "pondera"])
+        self.assertEqual(sorted(events), [1, 2])
+        for record in result["history"]:
+            self.assertEqual(
+                events[record["update"]]["training/grad_norm"], record["grad_norm"]
+            )
+        gradients = np.concatenate(
+            [p.grad.numpy().ravel() for p in model.parameters() if p.grad is not None],
+            dtype=np.float64,
+        )
+        np.testing.assert_allclose(
+            result["history"][-1]["grad_norm"], np.linalg.norm(gradients), rtol=1e-6
+        )
+        # Every update is telemetered; validation enriches the validating step
+        # with the development and internal series, and every value is finite.
+        sections = [
+            {key.split("/")[0] for key in events[step]} for step in sorted(events)
+        ]
+        self.assertEqual(
+            sections, [{"training"}, {"training", "development", "internal"}]
+        )
+        self.assertTrue(
+            all(
+                math.isfinite(value)
+                for data in events.values()
+                for value in data.values()
+            )
+        )
         local_config = json.loads((output / "config.json").read_text())
         self.assertEqual(local_config["arch"], "pondera")
         state = torch.load(output / "checkpoint.pth", weights_only=True)
         self.assertIsInstance(state["swanlab_run_id"], str)
         self.assertTrue(state["swanlab_run_id"])
-        artifacts = list((output / "swanlog").glob("run-*/backup.swanlab"))
+        run_dirs = list((output / "swanlog").glob("run-*"))
+        self.assertTrue(run_dirs)
+        tracked_config = yaml.safe_load(
+            (run_dirs[0] / "files" / "config.yaml").read_text()
+        )
+        self.assertEqual(tracked_config["arch"]["value"], "pondera")
+        artifacts = list((output / "swanlog").glob("run-*/run-*.swanlab"))
         self.assertTrue(artifacts)
         self.assertGreater(artifacts[0].stat().st_size, 0)
 
@@ -808,11 +891,6 @@ checkpoint_keep_last = 2
                 ):
                     for field in ("loss", "muon_lr", "adamw_lr"):
                         self.assertAlmostEqual(actual[field], expected[field], places=5)
-                streamed = [
-                    json.loads(line)
-                    for line in (output / "history.jsonl").read_text().splitlines()
-                ]
-                self.assertEqual(streamed, resumed["history"])
                 resumed_state = torch.load(output / "checkpoint.pth", weights_only=True)
                 for key, value in reference_state["model_state_dict"].items():
                     torch.testing.assert_close(
@@ -969,8 +1047,8 @@ checkpoint_keep_last = 2
                         track=False,
                     )
 
-    def test_history_follows_checkpoint_on_same_directory_resume(self):
-        output = self.root / "history-resume"
+    def test_resume_discards_validation_reports_after_checkpoint(self):
+        output = self.root / "report-resume"
         train(
             self.make_model(),
             self.model_config,
@@ -995,10 +1073,6 @@ checkpoint_keep_last = 2
             validation_document_steps=(2, 3),
         )
         self.assertTrue((output / "validation-00000003" / "summary.json").is_file())
-        history_path = output / "history.jsonl"
-        expected = [
-            json.loads(line)["loss"] for line in history_path.read_text().splitlines()
-        ]
         train(
             self.make_model(),
             self.model_config,
@@ -1012,23 +1086,6 @@ checkpoint_keep_last = 2
         self.assertEqual(first_report.read_text(), initial_summary)
         self.assertTrue((output / "validation-00000002" / "documents.jsonl").is_file())
         self.assertFalse((output / "validation-00000003").exists())
-        records = [json.loads(line) for line in history_path.read_text().splitlines()]
-        self.assertEqual([record["update"] for record in records], [1, 2, 3])
-        self.assertEqual([record["loss"] for record in records], expected)
-        with history_path.open("a") as handle:
-            handle.write('{"update":')
-        train(
-            self.make_model(),
-            self.model_config,
-            self.root / "packed",
-            self.config(4),
-            output,
-            resume=output / "checkpoint.pth",
-            track=False,
-        )
-        records = [json.loads(line) for line in history_path.read_text().splitlines()]
-        self.assertEqual([record["update"] for record in records], [1, 2, 3, 4])
-        self.assertEqual([record["loss"] for record in records[:3]], expected)
 
     def test_fractional_presentations_and_resume(self):
         documents = PackedDocuments(self.root / "packed")
@@ -1110,7 +1167,7 @@ checkpoint_keep_last = 2
                 track=False,
                 validation_document_steps=(1,),
             )
-        self.assertFalse((rejected / "history.jsonl").exists())
+        self.assertFalse((rejected / "progress.json").exists())
 
     def test_update_stop_keeps_schedule_and_paired_validation(self):
         documents = PackedDocuments(self.root / "packed")
@@ -1190,74 +1247,93 @@ checkpoint_keep_last = 2
         self.assertTrue((evidence / "summary.json").is_file())
 
     def test_distributed_matches_single_process_and_resume(self):
+        packed = self.root / "packed"
         config = self.config(2)
+        config.max_pack_tokens = int(PackedDocuments(packed).lengths.max())
         config.packs_per_update = 3
         config.val_every = 1
+        config.checkpoint_every = 1
+        reference_dir = self.root / "reference"
         reference = train(
             self.make_model(),
             self.model_config,
-            self.root / "packed",
+            packed,
             config,
-            self.root / "reference",
+            reference_dir,
             track=False,
+            validation_document_steps=(1, 2),
         )
         output = self.root / "distributed"
+        uninterrupted = output / "uninterrupted"
+        first_checkpoint = "checkpoint-00000001.pth"
         torch.multiprocessing.spawn(
             _ddp_worker,
             args=(
                 self.root / "store",
-                self.root / "packed",
+                packed,
                 self.model_config,
                 output,
                 config,
                 (
-                    ("partial", 2, None),
-                    ("resumed", 2, output / "partial" / "checkpoint-00000001.pth"),
+                    ("uninterrupted", 2, None),
+                    ("resumed", 2, uninterrupted / first_checkpoint),
                 ),
             ),
             nprocs=2,
             join=True,
         )
-        actual = []
-        for name in ("partial", "resumed"):
-            rows = [
-                json.loads(line)
-                for line in (output / name / "history.jsonl").read_text().splitlines()
-            ]
-            actual.extend(rows[:1] if name == "partial" else rows)
-        expected = reference["history"]
-        self.assertEqual(len(actual), len(expected))
-        self.assertEqual([row["micro_step"] for row in actual], [3, 6])
-        for observed, wanted in zip(actual, expected):
-            for field in (
-                "update",
-                "micro_step",
-                "tokens",
-                "labeled_tokens",
-                "val_labeled_tokens",
-                "epoch",
-            ):
+        rows = json.loads((uninterrupted / "result.json").read_text())
+        self.assertEqual([row["micro_step"] for row in rows], [3, 6])
+        exact_fields = (
+            "update",
+            "micro_step",
+            "tokens",
+            "labeled_tokens",
+            "val_labeled_tokens",
+            "presented_documents",
+            "epoch",
+            "muon_lr",
+            "adamw_lr",
+        )
+        approximate_fields = ("loss", "val_loss", "grad_norm")
+        for observed, wanted in zip(rows, reference["history"], strict=True):
+            for field in exact_fields:
                 self.assertEqual(observed[field], wanted[field])
-            self.assertAlmostEqual(observed["loss"], wanted["loss"], places=4)
-            self.assertAlmostEqual(observed["val_loss"], wanted["val_loss"], places=4)
-            self.assertEqual(observed["muon_lr"], wanted["muon_lr"])
-            self.assertEqual(observed["adamw_lr"], wanted["adamw_lr"])
+            # BF16 orthogonalization can amplify FP32 reduction-order rounding.
+            for field in approximate_fields:
+                self.assertAlmostEqual(observed[field], wanted[field], delta=2e-4)
 
-        reference_state = torch.load(
-            self.root / "reference" / "checkpoint.pth", weights_only=True
+        # The first-step moments capture the weighted gradient before
+        # orthogonalization affects the weights used by the next update.
+        reference_start = torch.load(
+            reference_dir / first_checkpoint, weights_only=True
         )
+        distributed_start = torch.load(
+            uninterrupted / first_checkpoint, weights_only=True
+        )
+        torch.testing.assert_close(
+            distributed_start["optimizer_state_dicts"],
+            reference_start["optimizer_state_dicts"],
+            rtol=1e-5,
+            atol=1e-8,
+        )
+        self.assertEqual(
+            distributed_start["model_state_dict"].keys(),
+            reference_start["model_state_dict"].keys(),
+        )
+
+        resumed = output / "resumed"
+        resumed_rows = json.loads((resumed / "result.json").read_text())
+        self.assertEqual(len(resumed_rows), 1)
+        for field in (*exact_fields, *approximate_fields):
+            self.assertEqual(resumed_rows[0][field], rows[-1][field])
+        resumed_state = torch.load(resumed / "checkpoint.pth", weights_only=True)
         distributed_state = torch.load(
-            output / "resumed" / "checkpoint.pth", weights_only=True
+            uninterrupted / "checkpoint.pth", weights_only=True
         )
-        reference_weights = reference_state["model_state_dict"]
-        distributed_weights = distributed_state["model_state_dict"]
-        self.assertEqual(distributed_weights.keys(), reference_weights.keys())
-        self.assertTrue(
-            all(not key.startswith("module.") for key in distributed_weights)
-        )
-        for key, wanted in reference_weights.items():
+        for field in ("model_state_dict", "optimizer_state_dicts"):
             torch.testing.assert_close(
-                distributed_weights[key], wanted, rtol=1e-4, atol=1e-5
+                resumed_state[field], distributed_state[field], rtol=0, atol=0
             )
 
     def test_distributed_finishes_uneven_presentation(self):
@@ -1309,10 +1385,7 @@ checkpoint_keep_last = 2
         expected = torch.load(root / "reference" / "checkpoint.pth", weights_only=True)
         self.assertEqual(actual["micro_step"], batches)
         self.assertEqual(actual["presented_documents"], len(indices))
-        observed = [
-            json.loads(line)
-            for line in (output / "full" / "history.jsonl").read_text().splitlines()
-        ]
+        observed = json.loads((output / "full" / "result.json").read_text())
         self.assertEqual(len(observed), reference["updates"])
         for record, wanted in zip(observed, reference["history"]):
             for field in (

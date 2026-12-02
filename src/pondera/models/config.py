@@ -18,10 +18,16 @@ class SegmentConfig:
 
 
 DIMENSIONS = ("hidden_size", "intermediate_size", "num_heads", "num_kv_heads")
-MODEL_SETTINGS = {*DIMENSIONS, "segments", "block_attn_res", "factorized_move_head"}
+MODEL_SETTINGS = {
+    *DIMENSIONS,
+    "segments",
+    "block_attn_res",
+    "factorized_move_head",
+    "loop_gate_rank",
+}
 
 
-def _parse_segments(segments, block_attn_res):
+def _parse_segments(segments):
     if not isinstance(segments, list) or not segments:
         raise ValueError("[model] segments must be a nonempty array of tables")
     parsed = []
@@ -31,10 +37,6 @@ def _parse_segments(segments, block_attn_res):
         repeat = segment.get("repeat", 1)
         if type(repeat) is not int or repeat < 1:
             raise ValueError("Segment repeat must be a positive integer")
-        if repeat > 1 and not block_attn_res:
-            raise ValueError(
-                "Repeated segments use Block AttnRes to read the prior pass"
-            )
         blocks = segment.get("blocks")
         if not isinstance(blocks, list) or not blocks:
             raise ValueError("A model segment requires a nonempty blocks array")
@@ -84,4 +86,8 @@ def validate_model_config(config):
     for name in ("block_attn_res", "factorized_move_head"):
         if type(config.get(name, False)) is not bool:
             raise ValueError(f"[model] {name} must be a boolean")
-    return _parse_segments(config.get("segments"), config.get("block_attn_res", False))
+    if "loop_gate_rank" in config:
+        rank = config["loop_gate_rank"]
+        if type(rank) is not int or rank < 1:
+            raise ValueError("[model] loop_gate_rank must be a positive integer")
+    return _parse_segments(config.get("segments"))

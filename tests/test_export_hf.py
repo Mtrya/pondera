@@ -57,7 +57,7 @@ class ExportTests(unittest.TestCase):
             for shard in manifest["shards"]:
                 table = pq.read_table(release / shard["path"] / "data.parquet")
                 self.assertEqual(table.schema, TRACE_SCHEMA)
-                self.assertEqual(len(table.schema), 17)
+                self.assertEqual(len(table.schema), 15)
                 local.extend(table.to_pylist())
             for split, local_split in (("train", "train"), ("validation", "val")):
                 path = run / "export" / "data" / f"{split}-00000000.parquet"
@@ -89,6 +89,13 @@ class ExportTests(unittest.TestCase):
             self.assertTrue(any(" BOARD " in row["trace_text"] for row in rows))
 
             export_hf(release, run / "export-again", batch_size=1)
+            # A stopped job can leave completed parts in the unpublished directory.
+            workspace = run / ".export-again.exporting"
+            (run / "export-again").rename(workspace)
+            (workspace / "data" / "validation-00000000.parquet").unlink()
+            retried = export_hf(release, run / "export-again", batch_size=1)
+            self.assertEqual(retried, result)
+            self.assertFalse(workspace.exists())
             for name in ("train-00000000.parquet", "validation-00000000.parquet"):
                 self.assertEqual(
                     (run / "export" / "data" / name).read_bytes(),

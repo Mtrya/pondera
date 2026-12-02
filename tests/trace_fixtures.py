@@ -5,7 +5,9 @@ import re
 from pathlib import Path
 
 
-def trace_config_text(width=1, depth=4, joint=None, presentations=None, timeout=None):
+def trace_config_text(
+    width=1, depth=4, joint=None, presentations=None, timeout=None, *, release_workers=1
+):
     text = Path("configs/data.toml").read_text(encoding="utf-8")
     if joint is None:
         joint = [{"width": width, "depth": depth, "probability": 1.0}]
@@ -21,6 +23,8 @@ def trace_config_text(width=1, depth=4, joint=None, presentations=None, timeout=
         + "]\n\n"
     )
     text = re.sub(r"(?ms)^\[search\]\n.*?(?=^\[)", lambda _: search, text)
+    release = f"[release]\nshard_size = 1024\nworkers = {release_workers}\nstart_shard = 0\n\n"
+    text = re.sub(r"(?ms)^\[release\]\n.*?(?=^\[)", lambda _: release, text)
     if presentations is not None:
         table = (
             "{ "
@@ -36,37 +40,21 @@ def trace_config_text(width=1, depth=4, joint=None, presentations=None, timeout=
     return text
 
 
-def tie_sidecar_lines(case, lines):
-    """Make round one of middlegame_black_w3 end on an exact value tie.
-
-    The real round ranks f6e4 (-2360) over c5f2 (-2458). The copy gives the
-    rank to c5f2 and makes the values equal, so the written values alone
-    cannot name the champion. It is only used with that fixture.
-    """
-    if case != "middlegame_black_w3":
-        return lines
+def engine_order_sidecar_lines(lines):
+    """Rank c5f2 above f6e4 with a lower raw score and a lower value bin."""
     events = [json.loads(line) for line in lines]
-
-    def event(**fields):
-        matches = [
-            item
-            for item in events
-            if all(item.get(key) == value for key, value in fields.items())
-        ]
-        if len(matches) != 1:
-            raise AssertionError(f"expected one event matching {fields}")
-        return matches[0]
-
-    promote = event(type="candidate", round=1, attempt=2, call="promote", move="c5f2")
-    promote["raw"], promote["cp"] = 2360, 624
-    frontier = event(type="frontier", round=1, attempt=2, path=["c5f2"])
-    frontier["raw"], frontier["cp"] = 2360, 624
-    attempt = event(type="attempt", round=1, attempt=2)
-    attempt["raw"], attempt["cp"] = -2360, -624
-    end = event(type="round_end", round=1)
-    rank = {entry["move"]: entry for entry in end["rank"]}
-    rank["c5f2"].update(raw=-2360, cp=-624)
-    end["rank"] = [rank["c5f2"], rank["f6e4"], rank["c6d4"]]
+    for event in events:
+        if event.get("round") != 1:
+            continue
+        if event["type"] == "round_end":
+            f6e4, c5f2, c6d4 = event["rank"]
+            f6e4["wdl"] = [0, 100, 900]
+            event["rank"] = [c5f2, f6e4, c6d4]
+        elif event.get("attempt") == 1 and event.get("bound") == "exact":
+            if event["type"] == "attempt":
+                event["wdl"] = [0, 100, 900]
+            elif event.get("path") == ["f6e4"]:
+                event["wdl"] = [900, 100, 0]
     return [json.dumps(item, separators=(",", ":")) for item in events]
 
 
@@ -81,7 +69,6 @@ def read_release_rows(directory):
         _, rows, arrays = verify_shard_files(directory, shard)
         for index, row in enumerate(rows):
             length = int(arrays["trace_atom_count"][index])
-            count = int(arrays["state_count"][index])
             tokens = arrays["trace_atom_ids"][index][:length]
             output[(row["root_id"], row["presentation"])] = {
                 "row": row,
@@ -89,9 +76,5 @@ def read_release_rows(directory):
                 "trace_roles": tuple(
                     int(value) for value in derive_trace_roles(tokens)
                 ),
-                "state": {
-                    name: tuple(int(value) for value in arrays[name][index][:count])
-                    for name in ("state_best", "state_value")
-                },
             }
     return output
