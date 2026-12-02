@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import torch
 from torch import nn
+from torch.autograd.function import once_differentiable
 from torch.nn import functional as F
 
 from pondera.models.memory import RecurrentAttention, convolution_step
@@ -92,6 +93,60 @@ def delta_attention(
     return torch.cat(outputs).to(v.dtype), torch.stack(
         states
     ) if output_final_state else None
+
+
+class _StackStateRead(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q_reads, bank, groups, scale):
+        ctx.save_for_backward(q_reads, bank)
+        ctx.groups, ctx.scale = groups, scale
+        out = torch.empty_like(q_reads)
+        offset = 0
+        with torch.autocast(device_type=q_reads.device.type, enabled=False):
+            for tokens, segment in groups:
+                rows = slice(offset, offset + len(tokens))
+                q = q_reads[rows]
+                if isinstance(segment, int):
+                    read = torch.einsum("nhd,hdv->nhv", q, bank[segment])
+                else:
+                    read = torch.einsum(
+                        "nhd,nhdv->nhv", q, bank.index_select(0, segment)
+                    )
+                out[rows] = read.mul_(scale)
+                offset = rows.stop
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dout):
+        q_reads, bank = ctx.saved_tensors
+        dq = torch.empty_like(q_reads)
+        d_bank = torch.zeros_like(bank)
+        offset = 0
+        with torch.autocast(device_type=q_reads.device.type, enabled=False):
+            for tokens, segment in ctx.groups:
+                rows = slice(offset, offset + len(tokens))
+                q, grad = q_reads[rows], dout[rows]
+                if isinstance(segment, int):
+                    dq[rows] = torch.einsum("nhv,hdv->nhd", grad, bank[segment]).mul_(
+                        ctx.scale
+                    )
+                    d_bank[segment].add_(
+                        torch.einsum("nhd,nhv->hdv", q, grad), alpha=ctx.scale
+                    )
+                else:
+                    state = bank.index_select(0, segment)
+                    dq[rows] = torch.einsum("nhv,nhdv->nhd", grad, state).mul_(
+                        ctx.scale
+                    )
+                    del state
+                    d_bank.index_add_(
+                        0,
+                        segment,
+                        torch.einsum("nhd,nhv->nhdv", q, grad).mul_(ctx.scale),
+                    )
+                offset = rows.stop
+        return dq, d_bank, None, None
 
 
 @dataclass(frozen=True)
@@ -200,10 +255,14 @@ class KimiDeltaAttention(RecurrentAttention):
             normalize_qk=self.readout_gate is None,
         )
 
-    def _stack_read(self, q, state):
+    def _stack_read_query(self, q):
         if self.readout_gate is None:
             q = _l2_normalize_fp32(q).to(q.dtype)
-        return (q.float().unsqueeze(-1) * state.float()).sum(-2) * self.head_dim**-0.5
+        return q.float()
+
+    def _stack_read(self, q, state):
+        q = self._stack_read_query(q)
+        return (q.unsqueeze(-1) * state.float()).sum(-2) * self.head_dim**-0.5
 
     def _stack_memory(self, inputs, plan, *, save=False):
         q, _, v, _, _ = inputs
@@ -227,16 +286,19 @@ class KimiDeltaAttention(RecurrentAttention):
         reads = plan.read_token_indices
         all_states = torch.cat(states) if states and (save or reads.numel()) else None
         if reads.numel():
-            zero = torch.zeros(
-                (1, self.stack_heads, self.head_dim, self.head_dim),
-                device=v.device,
-                dtype=torch.float32,
-            )
-            bank = zero if all_states is None else torch.cat((zero, all_states))
-            state = bank.index_select(0, plan.read_seg_ids + 1)
-            output = self._stack_read(q.index_select(0, reads), state).to(v.dtype)
+            q_reads = self._stack_read_query(q.index_select(0, reads))
+            output = _StackStateRead.apply(
+                q_reads,
+                all_states.float(),
+                plan.hot_reads + plan.cold_reads,
+                self.head_dim**-0.5,
+            ).to(v.dtype)
             indices.append(reads)
             pieces.append(output)
+        zero_reads = plan.zero_read_token_indices
+        if zero_reads.numel():
+            indices.append(zero_reads)
+            pieces.append(v.new_zeros((len(zero_reads), *v.shape[1:])))
         output = v.new_empty(v.shape)
         if indices:
             output = output.index_copy(0, torch.cat(indices), torch.cat(pieces))

@@ -5,6 +5,7 @@ from functools import cache
 
 import torch
 from torch import nn
+from torch.autograd.function import once_differentiable
 
 from pondera.models.stack_topology import (
     StackCursor,
@@ -118,52 +119,120 @@ def varlen_attention(
     return eager_varlen_attention(q, k, v, cu_seqlens, is_causal)
 
 
-def tree_varlen_attention(q, k, v, tree_plan, query_chunk=4096):
+def _tree_chunk_probs(q, k_root, k_branch, mask, scale, lse=None):
+    scores_root = torch.einsum("qhgd,rhd->qhgr", q, k_root).mul_(scale)
+    scores_branch = torch.einsum("qhgd,qbhd->qhgb", q, k_branch).mul_(scale)
+    scores_branch.masked_fill_(~mask[:, None, None, :], -torch.inf)
+    if lse is None:
+        lse = torch.logaddexp(scores_root.logsumexp(-1), scores_branch.logsumexp(-1))
+    return (
+        scores_root.sub_(lse[..., None]).exp_(),
+        scores_branch.sub_(lse[..., None]).exp_(),
+        lse,
+    )
+
+
+class _TreeAttention(torch.autograd.Function):
+    """Keep the per-query normalizers and recompute one branch chunk at a time."""
+
+    @staticmethod
+    def forward(ctx, q, k, v, doc, query_chunk):
+        ctx.doc, ctx.query_chunk = doc, query_chunk
+        root_len = doc.root_end + 1 - doc.start
+        scale = q.shape[-1] ** -0.5
+        grouped = q.unflatten(1, (k.shape[1], -1))
+        out = q.new_empty(grouped.shape, dtype=torch.float32)
+        lse = q.new_empty(grouped.shape[:-1], dtype=torch.float32)
+        with torch.autocast(device_type=q.device.type, enabled=False):
+            k_root, v_root = k[:root_len].float(), v[:root_len].float()
+            for rows, indices, mask, _, _ in doc.branch_chunks(query_chunk):
+                p_root, p_branch, normalizer = _tree_chunk_probs(
+                    grouped[rows].float(), k_root, k[indices].float(), mask, scale
+                )
+                lse[rows] = normalizer
+                out[rows] = torch.einsum("qhgr,rhd->qhgd", p_root, v_root)
+                out[rows].add_(
+                    torch.einsum("qhgb,qbhd->qhgd", p_branch, v[indices].float())
+                )
+                del p_root, p_branch
+        ctx.save_for_backward(q, k, v, out, lse)
+        return out.flatten(1, 2).to(v.dtype)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dout):
+        q, k, v, out, lse = ctx.saved_tensors
+        doc = ctx.doc
+        root_len = doc.root_end + 1 - doc.start
+        scale = q.shape[-1] ** -0.5
+        grouped = q.unflatten(1, (k.shape[1], -1))
+        dout = dout.unflatten(1, (k.shape[1], -1))
+        dq = torch.empty_like(grouped)
+        dk = torch.zeros_like(k, dtype=torch.float32)
+        dv = torch.zeros_like(v, dtype=torch.float32)
+        with torch.autocast(device_type=q.device.type, enabled=False):
+            k_root, v_root = k[:root_len].float(), v[:root_len].float()
+            for rows, indices, mask, valid_flat, targets in doc.branch_chunks(
+                ctx.query_chunk
+            ):
+                query, grad = grouped[rows].float(), dout[rows].float()
+                k_branch, v_branch = k[indices].float(), v[indices].float()
+                p_root, p_branch, _ = _tree_chunk_probs(
+                    query, k_root, k_branch, mask, scale, lse[rows]
+                )
+                delta = (grad * out[rows]).sum(-1, keepdim=True)
+                ds_root = torch.einsum("qhgd,rhd->qhgr", grad, v_root)
+                ds_root.sub_(delta).mul_(p_root).mul_(scale)
+                ds_branch = torch.einsum("qhgd,qbhd->qhgb", grad, v_branch)
+                ds_branch.sub_(delta).mul_(p_branch).mul_(scale)
+                dq[rows] = torch.einsum(
+                    "qhgr,rhd->qhgd", ds_root, k_root
+                ) + torch.einsum("qhgb,qbhd->qhgd", ds_branch, k_branch)
+                dk[:root_len].add_(torch.einsum("qhgr,qhgd->rhd", ds_root, query))
+                dv[:root_len].add_(torch.einsum("qhgr,qhgd->rhd", p_root, grad))
+                if len(targets):
+                    dk.index_add_(
+                        0,
+                        targets,
+                        torch.einsum("qhgb,qhgd->qbhd", ds_branch, query)
+                        .flatten(0, 1)
+                        .index_select(0, valid_flat),
+                    )
+                    dv.index_add_(
+                        0,
+                        targets,
+                        torch.einsum("qhgb,qhgd->qbhd", p_branch, grad)
+                        .flatten(0, 1)
+                        .index_select(0, valid_flat),
+                    )
+                del k_branch, v_branch, p_root, p_branch, ds_root, ds_branch
+        return dq.flatten(1, 2), dk.to(k.dtype), dv.to(v.dtype), None, None
+
+
+def tree_varlen_attention(q, k, v, tree_plan, query_chunk=2048):
     """Causal attention over the root prefix and each query's active branch."""
-    group = q.shape[1] // k.shape[1]
-    scale = q.shape[-1] ** -0.5
+    kv_heads = k.shape[1]
+    group = q.shape[1] // kv_heads
     outputs = []
     for doc in tree_plan.documents:
-        start, root_stop = doc.start, doc.root_end + 1
-        root_len = root_stop - start
-        outputs.append(
-            eager_varlen_attention(
-                q[start:root_stop],
-                k[start:root_stop],
-                v[start:root_stop],
-                torch.tensor([0, root_len]),
-            )
+        root_stop = doc.root_end + 1
+        root = slice(doc.start, root_stop)
+        qs = q[root].transpose(0, 1).unflatten(0, (kv_heads, group))
+        ks, vs = (
+            tensor[root].transpose(0, 1)[:, None].expand(-1, group, -1, -1)
+            for tensor in (k, v)
         )
-        if root_stop == doc.stop:
-            continue
-        k_root = k[start:root_stop].repeat_interleave(group, dim=1).float()
-        v_root = v[start:root_stop].repeat_interleave(group, dim=1).float()
-        branch_width = doc.branch_indices.shape[1]
-        with torch.autocast(device_type=q.device.type, enabled=False):
-            for offset in range(0, doc.stop - root_stop, query_chunk):
-                end = min(offset + query_chunk, doc.stop - root_stop)
-                query = q[root_stop + offset : root_stop + end].float()
-                scores_root = torch.einsum("qhd,rhd->qhr", query, k_root) * scale
-                if branch_width:
-                    indices = doc.branch_indices[offset:end]
-                    mask = doc.branch_mask[offset:end, None, :]
-                    k_branch = k[indices].repeat_interleave(group, dim=2).float()
-                    v_branch = v[indices].repeat_interleave(group, dim=2).float()
-                    scores_branch = (
-                        torch.einsum("qhd,qbhd->qhb", query, k_branch) * scale
-                    )
-                    scores_branch = scores_branch.masked_fill(~mask, -torch.inf)
-                    probs = torch.cat((scores_root, scores_branch), dim=-1).softmax(
-                        dim=-1
-                    )
-                    p_root, p_branch = probs.split((root_len, branch_width), dim=-1)
-                    out = torch.einsum("qhr,rhd->qhd", p_root, v_root)
-                    out = out + torch.einsum("qhb,qbhd->qhd", p_branch, v_branch)
-                else:
-                    out = torch.einsum(
-                        "qhr,rhd->qhd", scores_root.softmax(dim=-1), v_root
-                    )
-                outputs.append(out.to(v.dtype))
+        attended = nn.functional.scaled_dot_product_attention(
+            qs, ks, vs, is_causal=True
+        )
+        outputs.append(attended.flatten(0, 1).transpose(0, 1))
+        if root_stop < doc.stop:
+            tokens = slice(doc.start, doc.stop)
+            outputs.append(
+                _TreeAttention.apply(
+                    q[root_stop : doc.stop], k[tokens], v[tokens], doc, query_chunk
+                )
+            )
     return torch.cat(outputs) if outputs else q.new_empty(0, *q.shape[1:])
 
 

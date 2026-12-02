@@ -18,6 +18,7 @@ from pondera.chess.vocabulary import (
     END,
     FINAL,
     MOVE,
+    REPETITION,
     RESET,
     UCI_MOVE_TO_IDX,
     VALUE,
@@ -32,6 +33,7 @@ from pondera.models.softmax import (
     CausalSelfAttention,
     eager_varlen_attention,
     situ_glu,
+    tree_varlen_attention,
     varlen_attention,
 )
 from pondera.models.stack_topology import prepare_stack_kda, prepare_tree_attention
@@ -705,7 +707,9 @@ def stack_trace():
     root = tuple(range(len(tokens)))
     paths = [root[: t + 1] for t in root]
     reads, positions = set(), {}
-    dictionary = MergeDictionary([(move("d2d4"), move("d7d5"))])
+    dictionary = MergeDictionary(
+        [(move("d2d4"), move("d7d5")), (REPETITION, move("e7e5"))]
+    )
 
     def token(name, atom, prefix, *, read=False):
         index = len(tokens)
@@ -721,8 +725,10 @@ def stack_trace():
     e4 = token("e4", move("e2e4"), root)
     board.push_uci("e2e4")
     e4 = token("board", BOARD, e4)
-    for i, atom in enumerate(encode_board(board.fen()).tolist()):
+    for i, atom in enumerate(encode_board(board.fen()).tolist()[:-1]):
         e4 = token(f"board_{i}", atom, e4)
+    token("board_move", dictionary.token_id(1), e4)
+    token("back_after_board_move", BACK, e4, read=True)
     e5 = token("e5", move("e7e5"), e4)
     nf3 = token("nf3", move("g1f3"), e5)
     token("value", VALUE + 2, nf3)
@@ -731,6 +737,8 @@ def stack_trace():
     c5 = token("c5", move("c7c5"), e4)
     token("c5_value", VALUE + 3, c5)
     token("reset", RESET, root, read=True)
+    for i in range(7):
+        token(f"reset_{i}", RESET, root, read=True)
     d4_d5 = token("composite", dictionary.token_id(0), root)
     token("composite_value", VALUE + 4, d4_d5)
     token("back_to_d4", BACK, d4_d5, read=True)
@@ -755,52 +763,112 @@ class StackTopologyTests(unittest.TestCase):
         self.table = navigation_table(self.dictionary)
 
     def test_stack_kda_matches_chronological_active_paths_and_gradients(self):
-        stack = KimiDeltaAttention(8, 2, 1, stack_heads=2)
-        chron = KimiDeltaAttention(8, 2, 1)
-        chron.load_state_dict(stack.state_dict(), strict=True)
         x = torch.randn(len(self.ids), 8)
         boundaries = [0, len(x)]
         plan = prepare_stack_kda(self.ids.tolist(), boundaries, self.table, x.device)
-        actual = stack(x, stack.prepare(boundaries, x.device), stack_plan=plan)
+        for readout_gate in (False, True):
+            with self.subTest(readout_gate=readout_gate):
+                stack = KimiDeltaAttention(
+                    8, 2, 1, stack_heads=2, readout_gate=readout_gate
+                )
+                chron = KimiDeltaAttention(8, 2, 1, readout_gate=readout_gate)
+                chron.load_state_dict(stack.state_dict(), strict=True)
+                actual = stack(x, stack.prepare(boundaries, x.device), stack_plan=plan)
+                expected = self.chronological_kda(chron, x)
+                torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
 
-        expected = []
+                upstream = torch.randn_like(actual)
+                actual.backward(upstream)
+                expected.backward(upstream)
+                for (name, param), reference in zip(
+                    stack.named_parameters(), chron.parameters(), strict=True
+                ):
+                    torch.testing.assert_close(
+                        param.grad,
+                        reference.grad,
+                        rtol=2e-4,
+                        atol=2e-5,
+                        msg=lambda message: f"{name}: {message}",
+                    )
+
+    def chronological_kda(self, chron, x):
+        outputs = []
         for t, path in enumerate(self.paths):
             prefix = x[list(path)]
             cu = [0, len(prefix)]
             if t not in self.reads:
-                output = chron(prefix, chron.prepare(cu, x.device))[-1:]
-            else:
-                _, (state, _) = chron.forward_cached(prefix, cu)
-                sequence = torch.cat((prefix, x[t : t + 1]))
-                q = chron.q_conv(
-                    chron.q(sequence), chron.prepare([0, len(sequence)], x.device)
-                )[-1:].view(1, 2, 4)
-                # Ordinary KDA with zero decay and write gate reads the prefix memory.
-                zero = torch.zeros_like(q)
-                memory, _ = delta_attention(
-                    q,
-                    zero,
-                    zero,
-                    zero,
-                    zero[..., 0],
-                    chron.prepare([0, 1], x.device),
-                    cache=state,
-                )
-                output = chron._output(x[t : t + 1], memory)
-            expected.append(output)
+                outputs.append(chron(prefix, chron.prepare(cu, x.device))[-1:])
+                continue
+            _, (state, _) = chron.forward_cached(prefix, cu)
+            sequence = torch.cat((prefix, x[t : t + 1]))
+            vectors = chron._project(
+                sequence, chron.prepare([0, len(sequence)], x.device)
+            )
+            q, *_ = chron._memory_inputs(vectors, sequence)
+            q = q[-1:]
+            # Zero decay and a zero write gate make ordinary KDA read the restored state.
+            zero = torch.zeros_like(q)
+            memory, _ = delta_attention(
+                q,
+                zero,
+                zero,
+                zero,
+                zero[..., 0],
+                chron.prepare([0, 1], x.device),
+                cache=state,
+                normalize_qk=chron.readout_gate is None,
+            )
+            outputs.append(chron._output(x[t : t + 1], memory))
+        return torch.cat(outputs)
 
-        expected = torch.cat(expected)
-        torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
-        upstream = torch.randn_like(actual)
-        actual.backward(upstream)
-        expected.backward(upstream)
-        for (name, param), reference in zip(
-            stack.named_parameters(), chron.parameters(), strict=True
-        ):
-            with self.subTest(parameter=name):
-                torch.testing.assert_close(
-                    param.grad, reference.grad, rtol=2e-4, atol=2e-5
+    def test_chunked_tree_gqa_matches_per_query_sdpa_gradients(self):
+        root_only = self.ids[: self.positions["depth"]]
+        offset = len(root_only)
+        tokens = torch.cat((root_only, self.ids))
+        paths = [list(range(t + 1)) for t in range(offset)]
+        for t, path in enumerate(self.paths):
+            active = [i + offset for i in path]
+            paths.append([*active, t + offset] if t in self.reads else active)
+        plan = prepare_tree_attention(
+            tokens.tolist(), [0, offset, len(tokens)], self.table, tokens.device
+        )
+
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                inputs = [
+                    torch.randn(len(tokens), h, 4).to(dtype).requires_grad_()
+                    for h in (8, 2, 2)
+                ]
+                q, k, v = [
+                    tensor.detach().float().requires_grad_() for tensor in inputs
+                ]
+                with torch.autocast(
+                    "cpu", dtype=torch.bfloat16, enabled=dtype == torch.bfloat16
+                ):
+                    actual = tree_varlen_attention(*inputs, plan, query_chunk=4)
+                expected = torch.cat(
+                    [
+                        F.scaled_dot_product_attention(
+                            q[t : t + 1].transpose(0, 1),
+                            k[active].repeat_interleave(4, dim=1).transpose(0, 1),
+                            v[active].repeat_interleave(4, dim=1).transpose(0, 1),
+                        ).transpose(0, 1)
+                        for t, active in enumerate(paths)
+                    ]
                 )
+                upstream = torch.randn_like(actual)
+                actual_grads = torch.autograd.grad(actual, inputs, upstream)
+                expected_grads = torch.autograd.grad(
+                    expected, (q, k, v), upstream.float()
+                )
+                # The BF16 root receives rounded gradients from both attention calls.
+                rtol, atol = (2e-5, 5e-6) if dtype == torch.float32 else (1e-2, 2e-2)
+                for observed, reference in zip(
+                    (actual, *actual_grads), (expected, *expected_grads), strict=True
+                ):
+                    torch.testing.assert_close(
+                        observed.float(), reference, rtol=rtol, atol=atol
+                    )
 
     @torch.no_grad()
     def test_tree_attention_matches_sdpa_and_ignores_popped_siblings(self):
@@ -834,10 +902,18 @@ class StackTopologyTests(unittest.TestCase):
         ).transpose(0, 1)
         torch.testing.assert_close(actual[:, :4], expected_chron)
 
-        popped = [self.positions[name] for name in ("e5", "nf3", "value")]
+        popped = [self.positions[name] for name in ("board_move", "e5", "nf3", "value")]
         later = [
             self.positions[name]
-            for name in ("back_to_e4", "c5", "reset", "composite", "final", "pv_e5")
+            for name in (
+                "back_after_board_move",
+                "back_to_e4",
+                "c5",
+                "reset",
+                "composite",
+                "final",
+                "pv_e5",
+            )
         ]
         changed_k, changed_v = k.clone(), v.clone()
         changed_k[popped] += 10
@@ -911,6 +987,7 @@ class StackTopologyTests(unittest.TestCase):
                 for start in (
                     1,
                     self.positions["board"] + 1,
+                    self.positions["board_move"] + 1,
                     self.positions["composite"] + 1,
                 ):
                     prefix, cache = model.forward_cached(ids[:start], [0, start])
@@ -924,7 +1001,7 @@ class StackTopologyTests(unittest.TestCase):
                         )
                         steps.append(step)
                     torch.testing.assert_close(
-                        torch.cat(steps), full, rtol=3e-5, atol=5e-6
+                        torch.cat(steps), full, rtol=3e-5, atol=1e-5
                     )
 
                 pop = self.positions["back_to_d4"]

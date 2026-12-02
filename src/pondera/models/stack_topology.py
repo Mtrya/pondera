@@ -62,15 +62,20 @@ class StackCursor:
             self.frames.clear()
             return self.root, False
 
-        if self.in_board:
-            if ROOT in ops:
+        moves = 0
+        for op in ops:
+            if op == ROOT:
                 self.in_board = False
-        elif BOARD in ops:
-            self.in_board = True
-        elif ENTER in ops:
+            elif self.in_board:
+                continue
+            elif op == BOARD:
+                self.in_board = True
+            elif op == ENTER:
+                moves += 1
+        if moves:
             parent = self._top_token()
             self.frames.append([index])
-            self.frames.extend([] for _ in range(ops.count(ENTER) - 1))
+            self.frames.extend([] for _ in range(moves - 1))
             return parent, True
 
         if self.frames:
@@ -93,7 +98,9 @@ class StackKdaPlan:
     conv_ancestors: torch.Tensor
     waves: tuple[StackKdaWave, ...]
     read_token_indices: torch.Tensor
-    read_seg_ids: torch.Tensor
+    hot_reads: tuple[tuple[torch.Tensor, int], ...]
+    cold_reads: tuple[tuple[torch.Tensor, torch.Tensor], ...]
+    zero_read_token_indices: torch.Tensor
 
 
 def _stack_links(tokens, start, stop, table, cursor):
@@ -167,11 +174,38 @@ def _stack_kda_plan(links, device, retain=()):
         wave, local = segments[index]
         return wave_offsets[wave] + local
 
+    by_segment = {}
+    zero_reads = []
+    for token in reads:
+        segment = segment_id(parents[token])
+        if segment < 0:
+            zero_reads.append(token)
+        else:
+            by_segment.setdefault(segment, []).append(token)
+
+    hot, hot_tokens, cold_tokens, cold_segments = [], [], [], []
+    for segment, group in by_segment.items():
+        if len(group) >= 8:
+            start = len(hot_tokens)
+            hot_tokens.extend(group)
+            hot.append((slice(start, len(hot_tokens)), segment))
+        else:
+            cold_tokens.extend(group)
+            cold_segments.extend([segment] * len(group))
+    # Pack queries in group order so state reads can take contiguous slices.
+    read_token_indices = indices(hot_tokens + cold_tokens)
+    cold_read_indices = read_token_indices[len(hot_tokens) :]
+    cold_segment_ids = indices(cold_segments)
     plan = StackKdaPlan(
         indices(ancestors),
         tuple(prepared_waves),
-        indices(reads),
-        indices([segment_id(parents[t]) for t in reads]),
+        read_token_indices,
+        tuple((read_token_indices[rows], segment) for rows, segment in hot),
+        tuple(
+            (cold_read_indices[i : i + 256], cold_segment_ids[i : i + 256])
+            for i in range(0, len(cold_tokens), 256)
+        ),
+        indices(zero_reads),
     )
     return plan, [segment_id(t) for t in retain]
 
@@ -203,6 +237,33 @@ class TreeAttentionDocument:
     root_end: int
     branch_indices: torch.Tensor
     branch_mask: torch.Tensor
+    branch_lengths: np.ndarray
+    branch_indices_cpu: np.ndarray
+    branch_mask_cpu: np.ndarray
+    _chunk_cache: dict = field(default_factory=dict, repr=False, compare=False)
+
+    def branch_chunks(self, query_chunk):
+        chunks = self._chunk_cache.get(query_chunk)
+        if chunks is None:
+            device = self.branch_indices.device
+            built = []
+            for offset in range(0, len(self.branch_lengths), query_chunk):
+                rows = slice(offset, offset + query_chunk)
+                width = int(self.branch_lengths[rows].max())
+                flat = np.flatnonzero(self.branch_mask_cpu[rows, :width])
+                targets = self.branch_indices_cpu[rows, :width].reshape(-1)[flat]
+                built.append(
+                    (
+                        rows,
+                        self.branch_indices[rows, :width],
+                        self.branch_mask[rows, :width],
+                        torch.from_numpy(flat).to(device, non_blocking=True),
+                        torch.from_numpy(targets).to(device, non_blocking=True),
+                    )
+                )
+            chunks = tuple(built)
+            self._chunk_cache[query_chunk] = chunks
+        return chunks
 
 
 @dataclass(frozen=True)
@@ -226,11 +287,12 @@ def prepare_tree_document(tokens, start, stop, table, device, cursor):
             branch.append(index)
         rows.append(branch)
 
-    width = max(map(len, rows), default=0)
+    lengths = np.asarray([len(row) for row in rows], dtype=np.int64)
+    width = int(lengths.max(initial=0))
     indices = np.zeros((len(rows), width), dtype=np.int64)
     mask = np.zeros((len(rows), width), dtype=np.bool_)
     for i, row in enumerate(rows):
-        indices[i, : len(row)] = row
+        indices[i, : len(row)] = np.asarray(row, dtype=np.int64) - start
         mask[i, : len(row)] = True
     return TreeAttentionDocument(
         start,
@@ -238,6 +300,9 @@ def prepare_tree_document(tokens, start, stop, table, device, cursor):
         cursor.root if cursor.root >= 0 else start - 1,
         torch.from_numpy(indices).to(device, non_blocking=True),
         torch.from_numpy(mask).to(device, non_blocking=True),
+        lengths,
+        indices,
+        mask,
     )
 
 
