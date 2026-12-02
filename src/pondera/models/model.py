@@ -18,13 +18,29 @@ from pondera.models.temporal_navigation import NavigationRead
 
 
 class Block(nn.Module):
-    def __init__(self, width, intermediate_size, num_heads, num_kv_heads, attention):
+    def __init__(
+        self,
+        width,
+        intermediate_size,
+        num_heads,
+        num_kv_heads,
+        attention,
+        *,
+        kda_readout_gate=False,
+        kda_signed_beta=False,
+    ):
         super().__init__()
         self.norm_attention = RMSNorm(width)
         self.attention = (
             CausalSelfAttention(width, num_heads, num_kv_heads)
             if attention == "softmax"
-            else KimiDeltaAttention(width, num_heads, num_kv_heads)
+            else KimiDeltaAttention(
+                width,
+                num_heads,
+                num_kv_heads,
+                readout_gate=kda_readout_gate,
+                signed_beta=kda_signed_beta,
+            )
         )
         self.norm_ffn = RMSNorm(width)
         self.gate = nn.Linear(width, intermediate_size, bias=False)
@@ -66,6 +82,8 @@ class PonderaModel(nn.Module):
                 settings["num_heads"],
                 settings["num_kv_heads"],
                 spec.attention,
+                kda_readout_gate=settings.get("kda_readout_gate", False),
+                kda_signed_beta=settings.get("kda_signed_beta", False),
             )
             for segment in segments
             for spec in segment.blocks

@@ -8,6 +8,8 @@ import torch
 
 from pondera.models import PonderaModel
 from pondera.models.block_attn_res import DepthRead, summarize
+from pondera.models.config import validate_model_config
+from pondera.models.delta import KimiDeltaAttention
 from pondera.models.internals import Internals, attach, detach
 from pondera.models.softmax import (
     CausalSelfAttention,
@@ -282,6 +284,146 @@ class ModelTests(unittest.TestCase):
         torch.testing.assert_close(
             torch.cat((prefix, last)), full, rtol=0.02, atol=0.002
         )
+
+
+class KDAOptionsTests(unittest.TestCase):
+    def setUp(self):
+        torch.set_num_threads(1)
+        torch.manual_seed(17)
+
+    @torch.no_grad()
+    def test_kda_options_preserve_causality_packing_and_cached_parity(self):
+        ids, cu = packed_ids()
+        changed = ids.clone()
+        changed[-1] = (changed[-1] + 1) % MODEL["vocab_size"]
+        for readout_gate, signed_beta in ((True, False), (False, True), (True, True)):
+            with self.subTest(readout_gate=readout_gate, signed_beta=signed_beta):
+                model = PonderaModel(
+                    **MODEL, kda_readout_gate=readout_gate, kda_signed_beta=signed_beta
+                ).eval()
+                packed = model(ids, cu)
+                torch.testing.assert_close(
+                    packed[:-1], model(changed, cu)[:-1], rtol=0, atol=0
+                )
+                for start, stop in zip(cu[:-1].tolist(), cu[1:].tolist()):
+                    doc = ids[start:stop]
+                    full = model(doc, [0, len(doc)])
+                    torch.testing.assert_close(
+                        packed[start:stop], full, rtol=2e-5, atol=3e-5
+                    )
+                    prefix, cache = model.forward_cached(doc[:-1], [0, len(doc) - 1])
+                    last, _ = model.forward_cached(doc[-1:], [0, len(doc)], cache)
+                    torch.testing.assert_close(
+                        torch.cat((prefix, last)), full, rtol=2e-5, atol=3e-5
+                    )
+
+    def test_readout_parameters_split_between_adamw_and_muon(self):
+        attention = KimiDeltaAttention(32, 4, 2, readout_gate=True)
+        muon, adamw = split_parameters(attention)
+        muon_ids = {id(param) for param in muon}
+        adamw_ids = {id(param) for param in adamw}
+        self.assertEqual(attention.readout_static.ndim, 1)
+        self.assertIn(id(attention.readout_static), adamw_ids)
+        self.assertIn(id(attention.readout_gate[1].bias), adamw_ids)
+        for projection in attention.readout_gate:
+            self.assertIn(id(projection.weight), muon_ids)
+            self.assertGreater(projection.weight.norm().item(), 0.0)
+
+    @torch.no_grad()
+    def test_readout_static_changes_query_reads_and_preserves_state(self):
+        attention = KimiDeltaAttention(2, 1, 1, readout_gate=True)
+        x = torch.zeros(2, 2)
+        basis = torch.eye(2)
+        # Orthogonal keys write to separate rows. Large values make RMSNorm's
+        # epsilon negligible when comparing uniformly scaled reads.
+        vectors = torch.ones_like(x), basis, 16 * basis
+        prepared = attention.prepare([0, 2], x.device)
+        read, state = attention._memory(vectors, x, prepared, output_final_state=True)
+        output = attention._output(x, read)
+
+        attention.readout_static.mul_(2)
+        scaled, scaled_state = attention._memory(
+            vectors, x, prepared, output_final_state=True
+        )
+        torch.testing.assert_close(scaled_state, state, rtol=0, atol=0)
+        torch.testing.assert_close(scaled, 2 * read, rtol=0, atol=0)
+        torch.testing.assert_close(attention._output(x, scaled), output)
+
+        attention.readout_static[0].mul_(2)
+        changed, changed_state = attention._memory(
+            vectors, x, prepared, output_final_state=True
+        )
+        torch.testing.assert_close(changed_state, state, rtol=0, atol=0)
+        self.assertFalse(torch.allclose(attention._output(x, changed)[-1], output[-1]))
+
+    def test_signed_beta_matches_value_and_slope_at_zero_and_extends_writes(self):
+        attention = KimiDeltaAttention(1, 1, 1, signed_beta=True)
+        unsigned = KimiDeltaAttention(1, 1, 1)
+        x = torch.ones(1, 1)
+        prepared = attention.prepare([0, 1], x.device)
+        # A single unit key and value write beta into empty memory. At zero
+        # logit, the ordinary sigmoid has value 1/2 and slope 1/4.
+        vectors = x, 8 * x, x
+        with torch.no_grad():
+            attention.beta.weight.zero_()
+        logits = []
+        with attention.beta.register_forward_hook(
+            lambda _module, _inputs, output: logits.append(output)
+        ):
+            _, state = attention._memory(vectors, x, prepared, output_final_state=True)
+        (slope,) = torch.autograd.grad(state.sum(), logits[0])
+        self.assertAlmostEqual(state.item(), 0.5, places=6)
+        self.assertAlmostEqual(slope.item(), 0.25, places=6)
+
+        with torch.no_grad():
+            attention.beta.weight.fill_(10.0)
+            unsigned.load_state_dict(attention.state_dict())
+            _, signed_state = attention._memory(
+                vectors, x, prepared, output_final_state=True
+            )
+            _, unsigned_state = unsigned._memory(
+                vectors, x, prepared, output_final_state=True
+            )
+        self.assertGreater(signed_state.item(), 1.0)
+        self.assertLess(signed_state.item(), 2.0)
+        self.assertLess(unsigned_state.item(), 1.0)
+
+    def test_kda_options_require_booleans(self):
+        config = MODEL.copy()
+        config.pop("vocab_size")
+        for option in ("kda_readout_gate", "kda_signed_beta"):
+            with self.subTest(option=option), self.assertRaises(ValueError):
+                validate_model_config({**config, option: 1})
+
+    @torch.no_grad()
+    def test_internals_reports_enabled_kda_metrics(self):
+        ids, cu = packed_ids()
+        for option, metric in (
+            ("kda_readout_gate", "readout_gain"),
+            ("kda_signed_beta", "beta_gt_1"),
+        ):
+            with self.subTest(option=option):
+                model = PonderaModel(**MODEL, **{option: True}).eval()
+                internals = Internals()
+                attach(model, internals)
+                model(ids, cu)
+                self.assertEqual(
+                    {
+                        key
+                        for key in internals.report()
+                        if key.endswith(("/readout_gain", "/beta_gt_1"))
+                    },
+                    {
+                        f"kda/{layer}/{metric}"
+                        for layer in (
+                            "lay01/pass1",
+                            "lay02/pass1",
+                            "lay02/pass2",
+                            "lay04/pass1",
+                            "lay04/pass2",
+                        )
+                    },
+                )
 
 
 class LoopExecutionTests(unittest.TestCase):

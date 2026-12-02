@@ -23,6 +23,8 @@ MODEL_SETTINGS = {
     "segments",
     "block_attn_res",
     "factorized_move_head",
+    "kda_readout_gate",
+    "kda_signed_beta",
     "loop_gate_rank",
 }
 
@@ -83,7 +85,12 @@ def validate_model_config(config):
         or config["num_heads"] % config["num_kv_heads"]
     ):
         raise ValueError("[model] head counts must divide each other and hidden_size")
-    for name in ("block_attn_res", "factorized_move_head"):
+    for name in (
+        "block_attn_res",
+        "factorized_move_head",
+        "kda_readout_gate",
+        "kda_signed_beta",
+    ):
         if type(config.get(name, False)) is not bool:
             raise ValueError(f"[model] {name} must be a boolean")
     if "loop_gate_rank" in config:
