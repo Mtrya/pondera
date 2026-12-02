@@ -136,7 +136,7 @@ class _TreeAttention(torch.autograd.Function):
     """Keep the per-query normalizers and recompute one branch chunk at a time."""
 
     @staticmethod
-    def forward(ctx, q, k, v, doc, query_chunk):
+    def forward(ctx, q, k, v, doc, query_chunk, stats=None):
         ctx.doc, ctx.query_chunk = doc, query_chunk
         root_len = doc.root_end + 1 - doc.start
         scale = q.shape[-1] ** -0.5
@@ -150,6 +150,17 @@ class _TreeAttention(torch.autograd.Function):
                     grouped[rows].float(), k_root, k[indices].float(), mask, scale
                 )
                 lse[rows] = normalizer
+                if stats is not None:
+                    root_mass = p_root.sum(-1)
+                    max_prob = p_root.max(-1).values
+                    sq_sum = p_root.square().sum(-1)
+                    if p_branch.shape[-1]:
+                        max_prob = torch.maximum(max_prob, p_branch.max(-1).values)
+                        sq_sum = sq_sum + p_branch.square().sum(-1)
+                    stats["root_mass"].append(root_mass.detach().sum())
+                    stats["max_prob"].append(max_prob.detach().sum())
+                    stats["effective_keys"].append(sq_sum.reciprocal().detach().sum())
+                    stats["count"] += root_mass.numel()
                 out[rows] = torch.einsum("qhgr,rhd->qhgd", p_root, v_root)
                 out[rows].add_(
                     torch.einsum("qhgb,qbhd->qhgd", p_branch, v[indices].float())
@@ -206,10 +217,10 @@ class _TreeAttention(torch.autograd.Function):
                         .index_select(0, valid_flat),
                     )
                 del k_branch, v_branch, p_root, p_branch, ds_root, ds_branch
-        return dq.flatten(1, 2), dk.to(k.dtype), dv.to(v.dtype), None, None
+        return dq.flatten(1, 2), dk.to(k.dtype), dv.to(v.dtype), None, None, None
 
 
-def tree_varlen_attention(q, k, v, tree_plan, query_chunk=2048):
+def tree_varlen_attention(q, k, v, tree_plan, query_chunk=2048, *, stats=None):
     """Causal attention over the root prefix and each query's active branch."""
     kv_heads = k.shape[1]
     group = q.shape[1] // kv_heads
@@ -230,7 +241,12 @@ def tree_varlen_attention(q, k, v, tree_plan, query_chunk=2048):
             tokens = slice(doc.start, doc.stop)
             outputs.append(
                 _TreeAttention.apply(
-                    q[root_stop : doc.stop], k[tokens], v[tokens], doc, query_chunk
+                    q[root_stop : doc.stop],
+                    k[tokens],
+                    v[tokens],
+                    doc,
+                    query_chunk,
+                    stats,
                 )
             )
     return torch.cat(outputs) if outputs else q.new_empty(0, *q.shape[1:])
@@ -266,24 +282,26 @@ class CausalSelfAttention(nn.Module):
             cu = cu.to(device, non_blocking=True)
         return cu, maximum, ends
 
-    def __init__(self, hidden_size, num_heads, num_kv_heads, *, tree_attention=False):
+    def __init__(self, hidden_size, num_heads, num_kv_heads, *, tree_kv_heads=0):
         super().__init__()
         if hidden_size % num_heads or num_heads % num_kv_heads:
             raise ValueError("Head counts must divide each other and the width")
+        if type(tree_kv_heads) is not int or not 0 <= tree_kv_heads <= num_kv_heads:
+            raise ValueError("tree_kv_heads must be an integer from 0 to num_kv_heads")
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         self.head_dim = hidden_size // num_heads
-        self.tree_attention = tree_attention
-        if tree_attention:
-            self.tree_kv_heads = num_kv_heads // 2
-            self.chron_kv_heads = num_kv_heads - self.tree_kv_heads
-            group = num_heads // num_kv_heads
-            self.chron_heads = self.chron_kv_heads * group
-            self.tree_heads = self.tree_kv_heads * group
+        self.tree_kv_heads = tree_kv_heads
+        self.chron_kv_heads = num_kv_heads - tree_kv_heads
+        group = num_heads // num_kv_heads
+        self.chron_heads = self.chron_kv_heads * group
+        self.tree_heads = self.tree_kv_heads * group
         self.q = nn.Linear(hidden_size, hidden_size, bias=False)
         self.k = nn.Linear(hidden_size, num_kv_heads * self.head_dim, bias=False)
         self.v = nn.Linear(hidden_size, num_kv_heads * self.head_dim, bias=False)
         self.o = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.internals = None
+        self.internals_name = "lay?"
 
     def _project(self, x, *, value_input=None):
         shape = (x.shape[0], self.num_kv_heads, self.head_dim)
@@ -299,13 +317,39 @@ class CausalSelfAttention(nn.Module):
 
     def attend_projected(self, q, k, v, prepared, *, tree_plan=None):
         cu_seqlens, maximum, ends = prepared
-        if self.tree_attention:
+        if self.tree_kv_heads:
             chron, tree = self._split(q, k, v)
-            attended = varlen_attention(
-                *chron, cu_seqlens, max_seqlen=maximum, sequence_ends=ends
+            attended = (
+                varlen_attention(
+                    *chron, cu_seqlens, max_seqlen=maximum, sequence_ends=ends
+                )
+                if self.chron_kv_heads
+                else q[:, :0]
             )
-            branch = tree_varlen_attention(*tree, tree_plan)
-            return self.o(torch.cat((attended, branch), dim=1).flatten(1))
+            stats = (
+                {"root_mass": [], "max_prob": [], "effective_keys": [], "count": 0}
+                if self.internals is not None
+                else None
+            )
+            branch = tree_varlen_attention(*tree, tree_plan, stats=stats)
+            if self.internals is not None:
+                name = (
+                    f"tree_attn/{self.internals_name}/pass{self.internals.pass_index}"
+                )
+                self.internals.rms(f"{name}/tree_rms", branch)
+                if self.chron_kv_heads:
+                    self.internals.rms(f"{name}/chron_rms", attended)
+                if stats["count"]:
+                    count = float(stats["count"])
+                    for metric in ("root_mass", "max_prob", "effective_keys"):
+                        self.internals.mean(
+                            f"{name}/{metric}",
+                            torch.stack(stats[metric]).sum() / count,
+                        )
+            combined = (
+                torch.cat((attended, branch), dim=1) if self.chron_kv_heads else branch
+            )
+            return self.o(combined.flatten(1))
         return self.o(
             varlen_attention(
                 q, k, v, cu_seqlens, max_seqlen=maximum, sequence_ends=ends
@@ -386,7 +430,7 @@ class CausalSelfAttention(nn.Module):
     def attend_projected_cached(
         self, q, k, v, cu_seqlens, cache, *, host_tokens=None, table=None
     ):
-        if self.tree_attention:
+        if self.tree_kv_heads:
             if len(cu_seqlens) != 2 or not len(q):
                 raise ValueError("Cached decoding requires one nonempty document")
             if host_tokens is None or len(q) != len(host_tokens):
@@ -396,21 +440,30 @@ class CausalSelfAttention(nn.Module):
             chron, tree = self._split(q, k, v)
             q_chron, k_chron, v_chron = chron
             if cache is None:
-                cu, maximum, ends = self.prepare(cu_seqlens, q.device)
-                attended = varlen_attention(
-                    *chron, cu, max_seqlen=maximum, sequence_ends=ends
-                )
+                if self.chron_kv_heads:
+                    cu, maximum, ends = self.prepare(cu_seqlens, q.device)
+                    attended = varlen_attention(
+                        *chron, cu, max_seqlen=maximum, sequence_ends=ends
+                    )
+                    chron_cache = k_chron, v_chron
+                else:
+                    attended, chron_cache = q[:, :0], None
                 branch, tree_cache = self._tree_prefill(*tree, host_tokens, table)
-                chron_cache = k_chron, v_chron
             else:
-                chron_cache = _append_kv(cache[0], (k_chron, v_chron))
-                attended = varlen_attention(
-                    q_chron, *chron_cache, cu_seqlens, is_causal=False
-                )
+                if self.chron_kv_heads:
+                    chron_cache = _append_kv(cache[0], (k_chron, v_chron))
+                    attended = varlen_attention(
+                        q_chron, *chron_cache, cu_seqlens, is_causal=False
+                    )
+                else:
+                    attended, chron_cache = q[:, :0], None
                 branch, tree_cache = self._tree_step(
                     *tree, cu_seqlens, cache[1], host_tokens[0], table
                 )
-            out = self.o(torch.cat((attended, branch), dim=1).flatten(1))
+            combined = (
+                torch.cat((attended, branch), dim=1) if self.chron_kv_heads else branch
+            )
+            out = self.o(combined.flatten(1))
             return out, (chron_cache, tree_cache)
         if cache is None:
             return self.attend_projected(q, k, v, self.prepare(cu_seqlens, q.device)), (

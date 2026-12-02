@@ -30,13 +30,13 @@ class Block(nn.Module):
         kda_readout_gate=False,
         kda_signed_beta=False,
         kda_stack_heads=0,
-        tree_attention=False,
+        tree_kv_heads=0,
     ):
         super().__init__()
         self.norm_attention = RMSNorm(width)
         self.attention = (
             CausalSelfAttention(
-                width, num_heads, num_kv_heads, tree_attention=tree_attention
+                width, num_heads, num_kv_heads, tree_kv_heads=tree_kv_heads
             )
             if attention == "softmax"
             else KimiDeltaAttention(
@@ -70,9 +70,7 @@ class PonderaModel(nn.Module):
             block for segment in segments for block in segment.blocks
         )
         self.kda_stack_heads = settings.get("kda_stack_heads", 0)
-        self.has_tree_attention = any(
-            spec.tree_attention for spec in self.block_configs
-        )
+        self.has_tree_attention = any(spec.tree_kv_heads for spec in self.block_configs)
         self.segment_sizes = tuple(len(segment.blocks) for segment in segments)
         self.repetitions = tuple(segment.repeat for segment in segments)
         self.loop_segments = tuple(
@@ -95,7 +93,7 @@ class PonderaModel(nn.Module):
                 kda_readout_gate=settings.get("kda_readout_gate", False),
                 kda_signed_beta=settings.get("kda_signed_beta", False),
                 kda_stack_heads=self.kda_stack_heads,
-                tree_attention=spec.tree_attention,
+                tree_kv_heads=spec.tree_kv_heads,
             )
             for segment in segments
             for spec in segment.blocks
@@ -249,10 +247,10 @@ class PonderaModel(nn.Module):
         x = block.norm_attention(x)
         attention = block.attention
         options = {}
-        if spec.tree_attention or (spec.attention == "kda" and self.kda_stack_heads):
+        if spec.tree_kv_heads or (spec.attention == "kda" and self.kda_stack_heads):
             if prepared is None:
                 options = {"host_tokens": host_tokens, "table": self._navigation_table}
-            elif spec.tree_attention:
+            elif spec.tree_kv_heads:
                 options = {"tree_plan": tree_plan}
             else:
                 options = {"stack_plan": stack_plan}

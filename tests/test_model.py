@@ -27,7 +27,7 @@ from pondera.models import PonderaModel
 from pondera.models.block_attn_res import DepthRead, summarize
 from pondera.models.config import validate_model_config
 from pondera.models.delta import KimiDeltaAttention, delta_attention
-from pondera.models.internals import Internals, attach, detach
+from pondera.models.internals import Internals, attach, dashboard, detach
 from pondera.models.navigation import navigation_table
 from pondera.models.softmax import (
     CausalSelfAttention,
@@ -872,7 +872,7 @@ class StackTopologyTests(unittest.TestCase):
 
     @torch.no_grad()
     def test_tree_attention_matches_sdpa_and_ignores_popped_siblings(self):
-        attention = CausalSelfAttention(24, 6, 3, tree_attention=True)
+        attention = CausalSelfAttention(24, 6, 3, tree_kv_heads=1)
         attention.o.weight.copy_(torch.eye(24))
         length = len(self.ids)
         q, k, v = (torch.randn(length, heads, 4) for heads in (6, 3, 3))
@@ -933,9 +933,9 @@ class StackTopologyTests(unittest.TestCase):
         other = torch.tensor([3, 1, 4, BACK, FINAL])
         packed = torch.cat((ids, other))
         cu = [0, length, len(packed)]
-        for stack_heads, tree in ((2, False), (0, True), (2, True)):
-            with self.subTest(stack_heads=stack_heads, tree_attention=tree):
-                combined = bool(stack_heads and tree)
+        for stack_heads, tree_kv_heads in ((2, 0), (0, 1), (0, 2), (2, 1)):
+            with self.subTest(stack_heads=stack_heads, tree_kv_heads=tree_kv_heads):
+                combined = bool(stack_heads and tree_kv_heads)
                 model = PonderaModel(
                     **{
                         **MODEL,
@@ -952,7 +952,7 @@ class StackTopologyTests(unittest.TestCase):
                                     {
                                         "attention": "softmax",
                                         "group_end": True,
-                                        "tree_attention": tree,
+                                        "tree_kv_heads": tree_kv_heads,
                                         "navigation": combined,
                                         "value_source": "token_embedding"
                                         if combined
@@ -1021,13 +1021,15 @@ class StackTopologyTests(unittest.TestCase):
         for heads in (-1, config["num_heads"] + 1, True):
             with self.subTest(kda_stack_heads=heads), self.assertRaises(ValueError):
                 validate_model_config({**config, "kda_stack_heads": heads})
-        for kind, tree, kv_heads in (
-            ("kda", True, 2),
-            ("softmax", 1, 2),
-            ("softmax", True, 1),
+        for kind, tree_kv, kv_heads in (
+            ("kda", 1, 2),
+            ("softmax", -1, 2),
+            ("softmax", True, 2),
+            ("softmax", 3, 2),
+            ("softmax", 2, 1),
         ):
             with (
-                self.subTest(kind=kind, tree=tree, kv_heads=kv_heads),
+                self.subTest(kind=kind, tree_kv_heads=tree_kv, kv_heads=kv_heads),
                 self.assertRaises(ValueError),
             ):
                 validate_model_config(
@@ -1035,7 +1037,7 @@ class StackTopologyTests(unittest.TestCase):
                         **config,
                         "num_kv_heads": kv_heads,
                         "segments": [
-                            {"blocks": [{"attention": kind, "tree_attention": tree}]},
+                            {"blocks": [{"attention": kind, "tree_kv_heads": tree_kv}]},
                         ],
                     }
                 )
@@ -1047,7 +1049,7 @@ class StackTopologyTests(unittest.TestCase):
                 **segment,
                 "blocks": [
                     (dict(attention=block) if isinstance(block, str) else block)
-                    | {"tree_attention": False}
+                    | {"tree_kv_heads": 0}
                     for block in segment["blocks"]
                 ],
             }
@@ -1064,6 +1066,73 @@ class StackTopologyTests(unittest.TestCase):
             default.parameters(), disabled.parameters(), strict=True
         ):
             torch.testing.assert_close(left.grad, right.grad, rtol=0, atol=0)
+
+    @torch.no_grad()
+    def test_topology_internals_and_dashboard_metrics(self):
+        model = PonderaModel(
+            **{
+                **MODEL,
+                "vocab_size": CHESS_VOCAB_SIZE + len(self.dictionary),
+                "kda_stack_heads": 2,
+                "segments": [
+                    MODEL["segments"][0],
+                    {
+                        "repeat": 2,
+                        "blocks": [
+                            "kda",
+                            {
+                                "attention": "softmax",
+                                "group_end": True,
+                                "tree_kv_heads": 1,
+                            },
+                        ],
+                    },
+                ],
+            }
+        ).eval()
+        model.bind_tokenizer(self.dictionary)
+        internals = Internals()
+        attach(model, internals)
+        try:
+            model(self.ids, [0, len(self.ids)], host_tokens=self.ids.numpy())
+        finally:
+            detach(model)
+        metrics = internals.report()
+        for suffix in (
+            "kda/lay01/pass1/stack_beta",
+            "kda/lay01/pass1/chron_beta",
+            "kda/lay01/pass1/stack_retention",
+            "kda/lay01/pass1/chron_retention",
+            "kda/lay01/pass1/stack_gate",
+            "kda/lay01/pass1/chron_gate",
+            "kda/lay01/pass1/stack_rms",
+            "kda/lay01/pass1/chron_rms",
+            "kda/lay01/pass1/stack_read_rms",
+            "tree_attn/lay03/pass1/root_mass",
+            "tree_attn/lay03/pass2/root_mass",
+            "tree_attn/lay03/pass1/effective_keys",
+            "tree_attn/lay03/pass1/max_prob",
+            "tree_attn/lay03/pass1/tree_rms",
+            "tree_attn/lay03/pass1/chron_rms",
+        ):
+            self.assertIn(suffix, metrics)
+        self.assertGreaterEqual(metrics["tree_attn/lay03/pass1/root_mass"], 0.0)
+        self.assertLessEqual(metrics["tree_attn/lay03/pass1/root_mass"], 1.0)
+        self.assertGreaterEqual(metrics["tree_attn/lay03/pass1/effective_keys"], 1.0)
+        panel = dashboard({"metrics": metrics})
+        for key in (
+            "internal/stack_kda/stack_gate",
+            "internal/stack_kda/chron_gate",
+            "internal/stack_kda/stack_retention",
+            "internal/stack_kda/chron_retention",
+            "internal/stack_kda/stack_read_rms",
+            "internal/tree_attn/root_mass",
+            "internal/tree_attn/effective_keys",
+            "internal/tree_attn/max_prob",
+            "internal/tree_attn/tree_rms",
+            "internal/tree_attn/chron_rms",
+        ):
+            self.assertIn(key, panel)
 
 
 class NPUAttentionTests(unittest.TestCase):

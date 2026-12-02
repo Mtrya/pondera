@@ -62,6 +62,7 @@ def dashboard(record):
     """Flat panel metrics for one validation record's internals."""
     values = {}
     exported = {}
+    grouped = {}
     for key, value in record.get("metrics", {}).items():
         parts = key.split("/")
         if key.startswith("residual/") and parts[-1] == "entry":
@@ -71,8 +72,26 @@ def dashboard(record):
             values[f"{label}_p99" if parts[-1] == "token_rms_p99" else label] = value
         elif key.startswith("delta/"):
             exported.setdefault(parts[2], []).append(value)
+        elif key.startswith("kda/") and parts[-1] in (
+            "stack_gate",
+            "chron_gate",
+            "stack_retention",
+            "chron_retention",
+            "stack_read_rms",
+        ):
+            grouped.setdefault(f"internal/stack_kda/{parts[-1]}", []).append(value)
+        elif key.startswith("tree_attn/") and parts[-1] in (
+            "root_mass",
+            "effective_keys",
+            "max_prob",
+            "tree_rms",
+            "chron_rms",
+        ):
+            grouped.setdefault(f"internal/tree_attn/{parts[-1]}", []).append(value)
     for pass_key, group in exported.items():
         values[f"internal/cross_pass_group_rms/pass_{pass_key[4:]}_exported_groups"] = (
             math.sqrt(sum(value**2 for value in group) / len(group))
         )
+    for panel_key, items in grouped.items():
+        values[panel_key] = sum(items) / len(items)
     return values

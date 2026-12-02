@@ -227,8 +227,21 @@ class KimiDeltaAttention(RecurrentAttention):
             q = (q_norm * readout_gain).to(q.dtype)
         if self.internals is not None:
             name = f"kda/{self.internals_name}/pass{self.internals.pass_index}"
+            retention = decay.exp()
             self.internals.mean(f"{name}/beta", beta)
-            self.internals.mean(f"{name}/retention", decay.exp())
+            self.internals.mean(f"{name}/retention", retention)
+            if self.stack_heads:
+                self.internals.mean(f"{name}/stack_beta", beta[:, self.chron_heads :])
+                self.internals.mean(
+                    f"{name}/stack_retention", retention[:, self.chron_heads :]
+                )
+                if self.chron_heads:
+                    self.internals.mean(
+                        f"{name}/chron_beta", beta[:, : self.chron_heads]
+                    )
+                    self.internals.mean(
+                        f"{name}/chron_retention", retention[:, : self.chron_heads]
+                    )
             if self.signed_beta:
                 self.internals.mean(f"{name}/beta_gt_1", (beta > 1.0).float())
             if readout_gain is not None:
@@ -293,6 +306,9 @@ class KimiDeltaAttention(RecurrentAttention):
                 plan.hot_reads + plan.cold_reads,
                 self.head_dim**-0.5,
             ).to(v.dtype)
+            if self.internals is not None:
+                name = f"kda/{self.internals_name}/pass{self.internals.pass_index}"
+                self.internals.rms(f"{name}/stack_read_rms", output)
             indices.append(reads)
             pieces.append(output)
         zero_reads = plan.zero_read_token_indices
@@ -344,6 +360,11 @@ class KimiDeltaAttention(RecurrentAttention):
         stack, _ = self._stack_memory(
             tuple(tensor[:, self.chron_heads :] for tensor in inputs), stack_plan
         )
+        if self.internals is not None:
+            name = f"kda/{self.internals_name}/pass{self.internals.pass_index}"
+            self.internals.rms(f"{name}/stack_rms", stack)
+            if self.chron_heads:
+                self.internals.rms(f"{name}/chron_rms", chron)
         return self._output(x, torch.cat((chron, stack), dim=1))
 
     def _stack_prefill(self, x, prepared, tokens, table):
@@ -464,6 +485,12 @@ class KimiDeltaAttention(RecurrentAttention):
         if self.internals is not None:
             name = f"kda/{self.internals_name}/pass{self.internals.pass_index}"
             self.internals.mean(f"{name}/gate", gate)
+            if self.stack_heads:
+                self.internals.mean(f"{name}/stack_gate", gate[:, self.chron_heads :])
+                if self.chron_heads:
+                    self.internals.mean(
+                        f"{name}/chron_gate", gate[:, : self.chron_heads]
+                    )
         return self.o((self.norm_output(memory) * gate).reshape_as(x))
 
     def _project_cached(self, x, prepared, histories):
