@@ -82,7 +82,7 @@ def read_release(directory):
 
 
 def parquet_sources(directory, manifest=None):
-    """Yield (path, row count, split) in release or split-file order."""
+    """Yield (path, expected rows or None, split) in release or split-file order."""
     directory = Path(directory)
     manifest = read_release(directory) if manifest is None else manifest
     if manifest:
@@ -90,7 +90,10 @@ def parquet_sources(directory, manifest=None):
             path = directory / shard["path"]
             if path.suffix != ".parquet":
                 path /= "data.parquet"
-            yield path, shard["rows"], shard.get("split")
+            rows = shard["rows"]
+            if type(rows) is not int or rows < 0:
+                raise ValueError(f"Invalid shard row count in the release: {path}")
+            yield path, rows, shard.get("split")
         return
     root = directory / "data" if (directory / "data").is_dir() else directory
     paths = [root] if root.is_file() else sorted(root.glob("*.parquet"))
@@ -100,7 +103,7 @@ def parquet_sources(directory, manifest=None):
     for path in paths:
         yield (
             path,
-            pq.ParquetFile(path).metadata.num_rows,
+            None,
             splits.get(path.stem.split("-")[0]),
         )
 
@@ -176,7 +179,7 @@ def load_trace_arrays(directory):
 
 def open_trace_shard(path, expected_rows, columns):
     file = pq.ParquetFile(path)
-    if file.metadata.num_rows != expected_rows:
+    if expected_rows is not None and file.metadata.num_rows != expected_rows:
         raise ValueError(f"Shard row count differs from its release: {path}")
     schema = file.schema_arrow
     for name in (*TRACE_ARRAYS, *columns):

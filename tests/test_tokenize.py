@@ -436,6 +436,15 @@ class TokenizeTests(unittest.TestCase):
             load_manifest(serial / "packing.json"),
         )
 
+    def test_profile_can_stop_before_an_unreadable_standalone_file(self):
+        path, _, _ = next(parquet_sources(self.source))
+        source = self.root / "standalone"
+        source.mkdir()
+        shutil.copyfile(path, source / "01.parquet")
+        (source / "02.parquet").write_bytes(b"incomplete Parquet")
+        rows = load_rows(source, max_roots=1, workers=2)
+        self.assertEqual([row.root_id for row in rows], [self.original[0]["root_id"]])
+
     def test_resume_discards_array_tails_after_the_committed_prefix(self):
         source = self.root / "ordered"
         source.mkdir()
@@ -471,6 +480,39 @@ class TokenizeTests(unittest.TestCase):
         encode_dataset(source, clean, self.dictionary)
         for name in ("tokens.u16", "offsets.i64", "split.u8", "presentation.u8"):
             self.assertEqual((output / name).read_bytes(), (clean / name).read_bytes())
+
+    def test_standalone_resume_requires_the_same_parquet_snapshot(self):
+        for change in ("unchanged", "modified", "removed"):
+            with self.subTest(change=change):
+                source = self.root / change
+                source.mkdir()
+                paths = [
+                    Path(shutil.copyfile(path, source / f"{index}.parquet"))
+                    for index, (path, _, _) in enumerate(parquet_sources(self.source))
+                ]
+                output = self.root / f"{change}-packed"
+                # A filesystem collision prevents publication after the arrays are committed.
+                blocked = (
+                    output.with_name(f".{output.name}.encoding")
+                    / "packed"
+                    / "stats.json"
+                )
+                blocked.mkdir(parents=True)
+                with self.assertRaises(IsADirectoryError):
+                    encode_dataset(source, output, self.dictionary)
+                blocked.rmdir()
+                if change == "unchanged":
+                    result = encode_dataset(source, output, self.dictionary, workers=2)
+                    self.assertEqual(result["reused_shards"], len(paths))
+                    self.assert_encoded(output)
+                else:
+                    if change == "modified":
+                        pq.write_table(pq.read_table(paths[-1]), paths[0])
+                    else:
+                        paths[0].unlink()
+                    with self.assertRaises(ValueError):
+                        encode_dataset(source, output, self.dictionary)
+                    self.assertFalse(output.exists())
 
     def test_profile_preserves_splits_and_optional_empty_holdout(self):
         document, dictionaries = build_profile(

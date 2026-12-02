@@ -119,7 +119,10 @@ def main():
         if args.input is None and args.cache is None:
             parser.error("probe-puzzles requires --input or --cache")
         files = parquet_files(
-            source, args.cache, local=args.input, offline=args.offline
+            source,
+            None if args.cache is None else args.cache / source.name,
+            local=args.input,
+            offline=args.offline,
         )
         result = export_probe_puzzles(
             files,

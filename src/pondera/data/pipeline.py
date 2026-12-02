@@ -11,6 +11,7 @@ import fcntl
 import gc
 import hashlib
 import json
+import math
 import os
 import pickle
 import random
@@ -30,6 +31,8 @@ from multiprocessing import get_context
 from multiprocessing.util import Finalize
 from pathlib import Path
 from uuid import uuid4
+
+import numpy as np
 
 from pondera.chess import _rules as rules
 from pondera.chess.codec import value_bin
@@ -744,11 +747,14 @@ def _validate_shard_rows(
             # The column stores thousandth-resolution WDL values as float32.
             if (
                 expected_value is None
+                or not math.isfinite(expected_value)
                 or not -1 <= expected_value <= 1
-                or (
-                    VALUE + value_bin(round(expected_value, 3))
-                    != tokens[final_index + 2]
-                )
+            ):
+                raise ValueError(f"Final value differs from the trace: {root_id}")
+            rounded = round(expected_value, 3)
+            if (
+                np.float32(rounded) != np.float32(expected_value)
+                or VALUE + value_bin(rounded) != tokens[final_index + 2]
             ):
                 raise ValueError(f"Final value differs from the trace: {root_id}")
         elif expected_value is not None:

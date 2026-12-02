@@ -402,6 +402,13 @@ def train(
         if len(validation_indices)
         else 0,
     )
+    if probe is not None:
+        required_budget = max(len(turn.tokens) for turn in probe.turns)
+        if required_budget > validation_budget:
+            raise ValueError(
+                f"Probe requires a validation pack budget of {required_budget} tokens, "
+                f"got {validation_budget}"
+            )
     if not len(indices):
         raise ValueError("No eligible training documents selected")
     if cap > config.max_pack_tokens:
@@ -438,12 +445,9 @@ def train(
         },
     }
     if probe is not None:
-        probe_path = Path(probe_puzzles)
-        with probe_path.open("rb") as handle:
-            probe_sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
         run_config["probe_puzzles"] = {
-            "path": str(probe_path.resolve()),
-            "sha256": probe_sha256,
+            "path": str(Path(probe_puzzles).resolve()),
+            "sha256": probe.sha256,
             "count": len(probe.puzzles),
         }
     if run_config["data_identity"]["source_dataset_id"] is None:
@@ -458,11 +462,22 @@ def train(
         optimizer=config.optimizer,
     )
     micro_step = update = presented_documents = 0
+    swanlab_run_id = None
     if resume is not None:
         state = torch.load(resume, map_location=device, weights_only=True)
         version = state["format_version"]
         if version not in (3, CHECKPOINT_FORMAT_VERSION):
             raise ValueError("Unsupported training checkpoint format")
+        swanlab_run_id = state.get("swanlab_run_id")
+        saved_probe = state.get("probe_puzzles")
+        if (
+            track
+            and swanlab_run_id is not None
+            and saved_probe is not None
+            and saved_probe.get("sha256")
+            != (run_config.get("probe_puzzles") or {}).get("sha256")
+        ):
+            raise ValueError("Resume probe puzzle digest differs from checkpoint")
         for key in ("arch", "model_config", "data_identity", "tokenizer_identity"):
             if state[key] != run_config[key]:
                 raise ValueError(f"Resume {key} differs from checkpoint")
@@ -503,7 +518,6 @@ def train(
         (limit for limit in (config.updates, stop_after_update) if limit is not None),
         default=None,
     )
-    swanlab_run_id = state.get("swanlab_run_id") if resume is not None else None
     schedule_documents = (
         int(len(indices) * config.presentations) if config.updates is None else None
     )

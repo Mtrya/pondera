@@ -6,12 +6,14 @@ stratified subset with greedy autoregressive thinking using the shared
 inference Predictor.
 """
 
+import hashlib
 import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 import torch.distributed as dist
@@ -19,6 +21,7 @@ import torch.nn.functional as F
 
 from pondera.chess import _rules as rules
 from pondera.chess.codec import encode_board
+from pondera.chess.merge import decode
 from pondera.chess.symmetry import reflect_uci
 from pondera.chess.tracker import repetition_count
 from pondera.chess.vocabulary import CHESS_VOCAB_SIZE, FINAL, MOVE, UCI_MOVE_TO_IDX
@@ -94,7 +97,9 @@ def _prepare_puzzle(row, ordinal):
             raise ValueError(
                 f"Probe puzzle {ordinal} has no legal moves at ply {index}"
             )
-        tokens = tuple(encode_board(turn_fen).tolist()) + (FINAL,)
+        tokens = tuple(encode_board(turn_fen, repetition_count(board)).tolist()) + (
+            FINAL,
+        )
         turns.append(
             SolverTurn(
                 tokens=tokens,
@@ -118,18 +123,6 @@ def _prepare_puzzle(row, ordinal):
         rating=rating,
         turns=tuple(turns),
     )
-
-
-def _read_rows(path):
-    path = Path(path)
-    if path.suffix == ".parquet":
-        return pq.read_table(path).to_pylist()
-    rows = []
-    with path.open() as handle:
-        for line in handle:
-            if line.strip():
-                rows.append(json.loads(line))
-    return rows
 
 
 def _expected_solved(ratings, elo):
@@ -207,10 +200,11 @@ def _aggregate_puzzles(turn_slices, results, correct_col, mate_col):
 class PuzzleProbe:
     """Frozen held-out puzzle probe supporting batched zero-thinking and thinking."""
 
-    def __init__(self, puzzles):
+    def __init__(self, puzzles, sha256: str | None = None):
         if not puzzles:
             raise ValueError("Probe puzzle set must be nonempty")
         self.puzzles = tuple(puzzles)
+        self.sha256 = sha256
         turns = []
         slices = []
         for puzzle in self.puzzles:
@@ -222,8 +216,20 @@ class PuzzleProbe:
 
     @classmethod
     def from_file(cls, path):
-        rows = _read_rows(path)
-        return cls([_prepare_puzzle(row, index) for index, row in enumerate(rows)])
+        path = Path(path)
+        snapshot = path.read_bytes()
+        if path.suffix == ".parquet":
+            rows = pq.read_table(pa.BufferReader(snapshot)).to_pylist()
+        else:
+            rows = [
+                json.loads(line)
+                for line in snapshot.decode("utf-8").split("\n")
+                if line.strip()
+            ]
+        return cls(
+            [_prepare_puzzle(row, index) for index, row in enumerate(rows)],
+            sha256=hashlib.sha256(snapshot).hexdigest(),
+        )
 
     @torch.no_grad()
     def evaluate_zero(
@@ -395,7 +401,7 @@ class PuzzleProbe:
                     board.push_uci(puzzle.moves[0])
                     first_correct = False
                     whole_correct = False
-                    for ply in range(1, len(puzzle.moves), 2):
+                    for index, turn in enumerate(puzzle.turns):
                         generation = predictor.generate(
                             board.fen(),
                             repetition_count(board),
@@ -408,28 +414,24 @@ class PuzzleProbe:
                             counters[5] += 1.0
                         if generation.answer.valid:
                             counters[6] += 1.0
-                        decision = generation.answer.decision
-                        correct = False
-                        if (
-                            generation.answer.move_legal
-                            and decision is not None
-                            and decision != "<claim_draw>"
-                        ):
-                            candidate = rules.Move.from_uci(decision)
-                            board.push(candidate)
-                            correct = (
-                                candidate.uci() == puzzle.moves[ply]
-                                or board.is_checkmate()
-                            )
-                        if ply == 1:
+                        atoms = decode(generation.tokens, dictionary).tolist()
+                        final = atoms.index(FINAL) if FINAL in atoms else len(atoms)
+                        decision = None
+                        if final + 1 < len(atoms):
+                            decision = turn.legal_by_token.get(atoms[final + 1])
+                        correct = decision is not None and (
+                            decision[0] == turn.target_move or decision[1]
+                        )
+                        if index == 0:
                             first_correct = correct
                         if not correct:
-                            whole_correct = False
                             break
-                        if board.is_checkmate() or ply + 2 >= len(puzzle.moves):
+                        uci, is_mate = decision
+                        board.push_uci(uci)
+                        if is_mate or index + 1 == len(puzzle.turns):
                             whole_correct = True
                             break
-                        board.push_uci(puzzle.moves[ply + 1])
+                        board.push_uci(puzzle.moves[2 * index + 2])
                     counters[0] += 1.0
                     if first_correct:
                         counters[1] += 1.0

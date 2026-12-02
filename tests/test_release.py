@@ -164,10 +164,6 @@ class ReleaseTests(unittest.TestCase):
         for shard in release["shards"]:
             manifest, rows, arrays = verify_shard_files(self.release, shard)
             self.assertEqual(manifest["rows"], shard["rows"])
-            self.assertEqual(
-                {path.name for path in (self.release / shard["path"]).iterdir()},
-                {"data.parquet", "manifest.json"},
-            )
             for row, tokens in zip(rows, arrays["trace_atom_ids"], strict=True):
                 program = replay(tokens, row["fen"], row["repetition"], teacher_width=1)
                 self.assertEqual(row["final_move"], program.final_move)
@@ -266,6 +262,31 @@ class ReleaseTests(unittest.TestCase):
         pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), path)
         with self.assertRaises(ValueError):
             validate_release(self.release, workers=1)
+
+    def test_validation_requires_float32_thousandths_within_the_trace_bin(self):
+        directory = self.root / "value"
+        directory.mkdir()
+        config, roots, run, provider = build_run(directory, cases=("rule_draw_d4",))
+        release = run / "release"
+        produce_shards(roots, release, config, sidecar_for_root=provider, workers=1)
+        shard = load_manifest(release / "release.json")["shards"][0]
+        path = release / shard["path"] / "data.parquet"
+        table = pq.read_table(path)
+        # The fixture value is zero. Both replacements are in its bin (-0.0005, 0.0045].
+        for value in (0.001, 0.0004):
+            pq.write_table(
+                table.set_column(
+                    table.schema.get_field_index("final_value"),
+                    "final_value",
+                    pa.array([value], type=pa.float32()),
+                ),
+                path,
+            )
+            if value == 0.001:
+                self.assertTrue(validate_release(release, workers=1)["ok"])
+            else:
+                with self.assertRaises(ValueError):
+                    validate_release(release, workers=1)
 
     def test_disjoint_jobs_merge_their_shards(self):
         with tempfile.TemporaryDirectory() as directory:

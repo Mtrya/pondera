@@ -109,8 +109,7 @@ class PuzzleTests(unittest.TestCase):
             {key for key, _ in evaluated}, {row["root_id"] for row in roots}
         )
 
-    def test_offline_preparation_checks_the_staged_revision_and_bytes(self):
-        config = load_config(self.config())
+    def stage_puzzles(self, config, rows):
         source = config.sources[0]
         cache = self.root / "cache" / source.name
         snapshot = (
@@ -120,7 +119,7 @@ class PuzzleTests(unittest.TestCase):
             / source.revision
         )
         name = "data/puzzles.parquet"
-        parquet = self.parquet(self.rows[:2], snapshot / name)
+        parquet = self.parquet(rows, snapshot / name)
         (cache / f"{source.revision}.parquet.json").write_text(
             json.dumps(
                 {
@@ -130,8 +129,14 @@ class PuzzleTests(unittest.TestCase):
                 }
             )
         )
+        return cache.parent, parquet
+
+    def test_offline_preparation_checks_the_staged_revision_and_bytes(self):
+        config = load_config(self.config())
+        cache, parquet = self.stage_puzzles(config, self.rows[:2])
+        source = config.sources[0]
         destination = self.root / "offline-verified"
-        prepare_pool(config, destination, cache=cache.parent, offline=True)
+        prepare_pool(config, destination, cache=cache, offline=True)
         roots = list(RootPool(destination).iter_range())
         self.assertEqual(len(roots), 2)
         self.assertEqual(
@@ -141,8 +146,37 @@ class PuzzleTests(unittest.TestCase):
             handle.write(b"corruption")
         rejected = self.root / "offline-rejected"
         with self.assertRaises(CorpusError):
-            prepare_pool(config, rejected, cache=cache.parent, offline=True)
+            prepare_pool(config, rejected, cache=cache, offline=True)
         self.assertFalse(rejected.exists())
+
+    def test_offline_probe_export_reads_the_staged_source_cache(self):
+        config = self.config(fraction=0.5)
+        cache, _ = self.stage_puzzles(load_config(config), self.rows[:2])
+        output = self.root / "probe.jsonl"
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pondera.data",
+                "probe-puzzles",
+                "--config",
+                str(config),
+                "--offline",
+                "--cache",
+                str(cache),
+                "--count",
+                "1",
+                "--output",
+                str(output),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            [json.loads(line)["PuzzleId"] for line in output.read_text().splitlines()],
+            ["0000D"],
+        )
 
     def test_prefix_dedup_and_validation_are_stable_across_batches_and_workers(self):
         archive = Path(__file__).parent / "fixtures" / "root_corpus" / "ties.pgn"

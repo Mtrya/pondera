@@ -137,7 +137,7 @@ class MergeDictionary:
 
 def _atom_stream(sequence):
     if isinstance(sequence, np.ndarray) and sequence.dtype == np.int32:
-        stream = sequence
+        stream = np.asarray(sequence)
     else:
         stream = np.asarray(sequence, dtype=np.int64)
     if stream.ndim != 1:

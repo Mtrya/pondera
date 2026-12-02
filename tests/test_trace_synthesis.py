@@ -2,7 +2,7 @@ import json
 import unittest
 from pathlib import Path
 
-from trace_fixtures import tie_sidecar_lines
+from trace_fixtures import engine_order_sidecar_lines
 
 from pondera.chess import _rules as rules
 from pondera.chess.codec import mate_token, value_bin
@@ -268,6 +268,14 @@ class SynthesisTests(unittest.TestCase):
                     self.assertEqual(token, expected)
 
     def test_final_suffix_follows_the_deepest_accepted_round(self):
+        # The fixture WDL scalars 0.096, -1, -0.002, 0.999, and 0 fall in these bins.
+        expected_bins = {
+            "start_d4": 13,
+            "middlegame_black_d4": 0,
+            "claim_draw_d4": 9,
+            "capture_d4": 18,
+            "rule_draw_d4": 10,
+        }
         for name in CASES:
             with self.subTest(case=name):
                 sidecar, root, synthesized = synthesize_case(name)
@@ -292,7 +300,7 @@ class SynthesisTests(unittest.TestCase):
                 else:
                     self.assertEqual(
                         (full.tokens[full.tokens.index(FINAL) + 2] - VALUE),
-                        value_bin((deepest["wdl"][0] - deepest["wdl"][2]) / 1000),
+                        expected_bins[name],
                     )
                     self.assertIsNone(full.mate_distance)
 
@@ -347,16 +355,8 @@ class SynthesisTests(unittest.TestCase):
             [step.operation for step in program.steps if step.start >= final_start],
             ["final", "final_evaluate", "end"],
         )
-        self.assertEqual(
-            (full.tokens[full.tokens.index(FINAL) + 2] - VALUE),
-            value_bin(
-                (
-                    sidecar.round_ends[-1]["rank"][0]["wdl"][0]
-                    - sidecar.round_ends[-1]["rank"][0]["wdl"][2]
-                )
-                / 1000
-            ),
-        )
+        # WDL [2, 994, 4] gives -0.002, in bin 9 (-0.0065, -0.0005].
+        self.assertEqual(full.tokens[final_start + 2], VALUE + 9)
         self.assertIsNone(full.mate_distance)
 
     def test_claim_gate_treats_the_draw_score_jitter_as_a_draw(self):
@@ -418,10 +418,9 @@ class SynthesisTests(unittest.TestCase):
         for end in sidecar.round_ends:
             self.assertEqual(len(end["rank"]), sidecar.width)
 
-    def test_wide_tie_defers_to_the_engine_rank(self):
+    def test_wide_round_evaluation_follows_engine_order(self):
         directory = FIXTURES / "middlegame_black_w3"
-        lines = tie_sidecar_lines(
-            "middlegame_black_w3",
+        lines = engine_order_sidecar_lines(
             (directory / "sidecar.jsonl").read_text(encoding="utf-8").splitlines(),
         )
         sidecar = parse_sidecar(lines, teacher_width=3)
@@ -430,16 +429,20 @@ class SynthesisTests(unittest.TestCase):
         synthesized = synthesize_root(sidecar, root, config, seed=640)
         top = sidecar.round_ends[0]["rank"]
         self.assertEqual([entry["move"] for entry in top[:2]], ["c5f2", "f6e4"])
+        self.assertLess(top[0]["raw"], top[1]["raw"])
         full = synthesized.rows["full"]
         program = replay(full.tokens, root["fen"], root["repetition"], teacher_width=3)
         written = {
-            step.path[0]: full.tokens[step.start]
+            step.path: full.tokens[step.start]
             for index, step in enumerate(program.steps)
             if step.operation == "evaluate"
-            and len(step.path) == 1
+            and len(step.path) <= 1
             and round_of(program.steps, index) == 1
         }
-        self.assertEqual(written["c5f2"], written["f6e4"])
+        # The first two ranked values are -1 (bin 0) and -0.9 (bin 3).
+        self.assertEqual(written[("c5f2",)], VALUE)
+        self.assertEqual(written[("f6e4",)], VALUE + 3)
+        self.assertEqual(written[()], written[("c5f2",)])
         self.assertEqual(program.final_move, sidecar.round_ends[-1]["rank"][0]["move"])
 
     def test_wide_teacher_mate_suffix_matches_the_deepest_rank(self):

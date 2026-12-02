@@ -18,6 +18,7 @@ import torch
 import torch.distributed as dist
 import yaml
 from swanlab import Callback
+from swanlab.sdk.internal.context.components.callbacker import global_callbacker
 from test_release import CASES, build_run
 
 from pondera.chess.merge import MergeDictionary
@@ -368,6 +369,8 @@ checkpoint_keep_last = 2
         )
         reference_history = _stdout_records(full_result.stdout)
         resumed_history = _stdout_records(partial_result.stdout)
+        self.assertEqual([record["update"] for record in reference_history], [1, 2])
+        self.assertEqual([record["update"] for record in resumed_history], [2])
         self.assertEqual(
             [record["loss"] for record in resumed_history],
             [record["loss"] for record in reference_history[1:]],
@@ -559,6 +562,14 @@ checkpoint_keep_last = 2
             torch.testing.assert_close(
                 states[0][0]["model_state_dict"][key], weight, rtol=0, atol=0
             )
+
+    def test_probe_integer_fields_reject_none(self):
+        for config in (
+            TrainConfig(probe_think_puzzles=None),
+            TrainConfig(probe_reasoning_tokens=None),
+        ):
+            with self.assertRaises(ValueError):
+                config.validate()
 
     def test_invalid_direct_schedule_fails_before_creating_outputs(self):
         for field, value in (
@@ -782,8 +793,9 @@ checkpoint_keep_last = 2
         previous_mode = os.environ.get("SWANLAB_MODE")
         os.environ["SWANLAB_MODE"] = "offline"
         output = self.root / "tracked"
+        recorder = Recorder()
         try:
-            swanlab.merge_callbacks([Recorder()])
+            swanlab.merge_callbacks(recorder)
             result = train(
                 model,
                 model_config,
@@ -794,6 +806,7 @@ checkpoint_keep_last = 2
                 validation_internals=True,
             )
         finally:
+            global_callbacker.remove_callback(recorder.name)
             if previous_mode is None:
                 os.environ.pop("SWANLAB_MODE", None)
             else:

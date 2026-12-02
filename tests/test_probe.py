@@ -5,6 +5,7 @@ import json
 import math
 import os
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -13,11 +14,13 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import swanlab
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from swanlab import Callback
+from swanlab.sdk.internal.context.components.callbacker import global_callbacker
 
 from pondera.chess import _rules as rules
-from pondera.chess.codec import encode_board
+from pondera.chess.codec import decode_board, encode_board
 from pondera.chess.merge import MergeDictionary
 from pondera.chess.symmetry import reflect_uci
 from pondera.chess.vocabulary import (
@@ -39,7 +42,7 @@ from pondera.inference.vanilla_uci import choose_legal_move
 from pondera.models import PonderaModel
 from pondera.training.config import TrainConfig
 from pondera.training.packed import train, validation_loss
-from pondera.training.probe import PuzzleProbe, _pack_turn_indices, estimate_elo
+from pondera.training.probe import PuzzleProbe, estimate_elo
 
 FIXTURE_PUZZLES = Path(__file__).parent / "fixtures" / "lichess_puzzles" / "rows.jsonl"
 
@@ -98,6 +101,42 @@ def _write_packed(directory, documents, splits):
             "merge_entries": [],
         },
     )
+
+
+def _observed_zero_probe(rank=0, world_size=1):
+    torch.manual_seed(17)
+    model = PonderaModel(**TINY_MODEL).eval()
+    probe = PuzzleProbe.from_file(FIXTURE_PUZZLES)
+    observed = []
+
+    def record_turns(module, inputs):
+        ids, boundaries = inputs
+        observed.extend(
+            ids[start:stop].tolist() for start, stop in zip(boundaries, boundaries[1:])
+        )
+
+    with model.register_forward_pre_hook(record_turns):
+        metrics, first, whole = probe.evaluate_zero(
+            model, "cpu", budget=65536, rank=rank, world_size=world_size, subset_size=4
+        )
+    del metrics["zero_seconds"]
+    return observed, metrics, [first, whole]
+
+
+def _zero_probe_worker(rank, directory):
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{directory / 'gloo'}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        result = _observed_zero_probe(rank, world_size=2)
+        (directory / f"rank-{rank}.json").write_text(json.dumps(result))
+    finally:
+        dist.destroy_process_group()
 
 
 class ProbeTests(unittest.TestCase):
@@ -197,20 +236,10 @@ class ProbeTests(unittest.TestCase):
             estimate_elo([1200, 1800], [True, True]), 2200.0, places=5
         )
 
-    def test_zero_probe_matches_independent_solve_puzzle_nll_and_sharding(self):
+    def test_zero_probe_matches_independent_solve_puzzle_and_nll(self):
         torch.manual_seed(17)
         model = PonderaModel(**TINY_MODEL).eval()
         probe = PuzzleProbe.from_file(FIXTURE_PUZZLES)
-        # Verify turns shard across ranks even when all turns fit in one pack.
-        rank0 = _pack_turn_indices(
-            probe.turns, list(range(0, len(probe.turns), 4)), budget=65536
-        )
-        rank1 = _pack_turn_indices(
-            probe.turns, list(range(1, len(probe.turns), 4)), budget=65536
-        )
-        self.assertTrue(rank0 and rank1)
-        self.assertTrue(set(rank0[0]).isdisjoint(rank1[0]))
-
         # Use a tight budget that forces multiple packs to verify pack independence.
         metrics, subset_unmasked_first, subset_unmasked_whole = probe.evaluate_zero(
             model, "cpu", budget=128, subset_size=4
@@ -290,6 +319,94 @@ class ProbeTests(unittest.TestCase):
             places=4,
         )
 
+    @unittest.skipUnless(dist.is_gloo_available(), "Requires Gloo")
+    def test_zero_probe_evaluates_each_turn_once_across_ranks(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            torch.multiprocessing.spawn(_zero_probe_worker, args=(root,), nprocs=2)
+            outputs = [
+                json.loads((root / f"rank-{rank}.json").read_text())
+                for rank in range(2)
+            ]
+        expected_turns, expected_metrics, expected_subset = _observed_zero_probe()
+        expected_nll = expected_metrics.pop("zero_decision_nll")
+        all_turns = []
+        for turns, metrics, subset in outputs:
+            self.assertTrue(turns)
+            all_turns.extend(turns)
+            self.assertAlmostEqual(
+                metrics.pop("zero_decision_nll"), expected_nll, places=5
+            )
+            self.assertEqual(metrics, expected_metrics)
+            self.assertEqual(subset, expected_subset)
+        self.assertEqual(len(all_turns), expected_metrics["zero_turns"])
+        self.assertEqual(sorted(all_turns), sorted(expected_turns))
+
+    def test_zero_probe_encodes_repeated_positions(self):
+        row = {
+            "FEN": rules.STARTING_FEN,
+            "Moves": "g1f3 g8f6 f3g1 f6g8 g1f3 g8f6",
+            "Rating": 1500,
+        }
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "repetition.jsonl"
+            path.write_text(json.dumps(row) + "\n")
+            probe = PuzzleProbe.from_file(path)
+        # White's second Ng1-f3 repeats the position at Black's first turn.
+        self.assertEqual(
+            [decode_board(turn.tokens[:-1])[1] for turn in probe.turns],
+            [1, 1, 2],
+        )
+
+    def test_thinking_credits_the_first_decision_after_a_repeated_final(self):
+        row = {"FEN": rules.STARTING_FEN, "Moves": "e2e4 e7e5", "Rating": 1500}
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "one-turn.jsonl"
+            path.write_text(json.dumps(row) + "\n")
+            probe = PuzzleProbe.from_file(path)
+        model = PonderaModel(
+            **{
+                **TINY_MODEL,
+                "segments": [{"blocks": ["softmax"]}],
+                "block_attn_res": False,
+            }
+        ).eval()
+        move = MOVE + UCI_MOVE_TO_IDX["e2e4"]  # Black's ...e7-e5 in the root frame.
+        with torch.no_grad():
+            for parameter in model.parameters():
+                if parameter.ndim == 2:
+                    parameter.zero_()
+            model.token_embedding.weight[FINAL, 0] = 1
+            model.token_embedding.weight[move, 1] = 1
+            model.head.weight[move, 0] = 1
+            model.head.weight[FINAL, 1] = 4
+            # Uniform attention carries the move's signal to the second FINAL.
+            attention = model.blocks[0].attention
+            attention.v.weight[0, 1] = 16
+            attention.o.weight[2, 0] = 1
+            model.head.weight[END, 2] = 1
+        dictionary = MergeDictionary()
+        board = rules.Board(row["FEN"])
+        board.push_uci("e2e4")
+        generation = Predictor(model, dictionary, {}).generate(
+            board.fen(), reasoning_tokens=0, answer_tokens=3
+        )
+        self.assertEqual(generation.tokens, [FINAL, move, FINAL, END])
+        _, first, whole = probe.evaluate_zero(model, "cpu", 64, dictionary=dictionary)
+        self.assertEqual((first, whole), (1.0, 1.0))
+        thinking = probe.evaluate_thinking(
+            model,
+            dictionary,
+            "cpu",
+            reasoning_tokens=0,
+            answer_tokens=3,
+            zero_subset_first_acc=first,
+            zero_subset_whole_acc=whole,
+        )
+        self.assertEqual(thinking["think_gain_first"], 0.0)
+        self.assertEqual(thinking["think_gain_whole"], 0.0)
+        self.assertEqual(thinking["think_valid_rate"], 0.0)
+
     def test_thinking_probe_uses_same_policy_for_gain_and_reports_tokens(self):
         torch.manual_seed(19)
         model = PonderaModel(**TINY_MODEL).eval()
@@ -333,6 +450,107 @@ class ProbeTests(unittest.TestCase):
         self.assertLessEqual(with_budget["think_mean_tokens"], 4.0)
         self.assertTrue(0.0 <= with_budget["think_valid_rate"] <= 1.0)
         self.assertTrue(0.0 <= with_budget["think_truncation_rate"] <= 1.0)
+
+    def test_probe_budget_is_checked_even_with_probes_disabled(self):
+        row = {"FEN": rules.STARTING_FEN, "Moves": "e2e4 e7e5", "Rating": 1500}
+        short_fen = "8/8/8/8/8/1k6/7P/K7 w - - 0 1"
+        document = encode_board(short_fen).tolist() + [
+            FINAL,
+            MOVE + UCI_MOVE_TO_IDX["h2h3"],
+            VALUE + 10,
+            END,
+        ]
+        config = TrainConfig(
+            max_pack_tokens=32,
+            packs_per_update=1,
+            updates=1,
+            val_every=0,
+            probe_think_every=0,
+        )
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "probe.jsonl"
+            path.write_text(json.dumps(row) + "\n")
+            _write_packed(root / "packed", [document], [0])
+            output = root / "run"
+            with self.assertRaises(ValueError) as failure:
+                train(
+                    PonderaModel(**TINY_MODEL),
+                    TINY_MODEL,
+                    root / "packed",
+                    config,
+                    output,
+                    track=False,
+                    probe_puzzles=path,
+                )
+            # The probe board has 32 pieces, eight metadata atoms, and FINAL.
+            self.assertIn("41", str(failure.exception))
+            self.assertFalse((output / "progress.json").exists())
+
+    def test_tracked_resume_requires_the_checkpoint_probe_digest(self):
+        config = TrainConfig(
+            max_pack_tokens=64,
+            packs_per_update=1,
+            updates=2,
+            val_every=0,
+            probe_think_every=0,
+        )
+        row = {"FEN": rules.STARTING_FEN, "Moves": "e2e4 e7e5", "Rating": 1500}
+        document = encode_board(row["FEN"]).tolist() + [
+            FINAL,
+            MOVE + UCI_MOVE_TO_IDX["e2e4"],
+            VALUE + 10,
+            END,
+        ]
+        previous_mode = os.environ.get("SWANLAB_MODE")
+        os.environ["SWANLAB_MODE"] = "offline"
+        try:
+            with TemporaryDirectory() as directory:
+                root = Path(directory)
+                _write_packed(root / "packed", [document], [0])
+                original = root / "probe.jsonl"
+                original.write_text(json.dumps(row) + "\n")
+
+                def run(name, probe, **kwargs):
+                    return train(
+                        PonderaModel(**TINY_MODEL),
+                        TINY_MODEL,
+                        root / "packed",
+                        config,
+                        root / name,
+                        probe_puzzles=probe,
+                        **kwargs,
+                    )
+
+                run("tracked", original, stop_after_update=1)
+                checkpoint = root / "tracked" / "checkpoint.pth"
+                relocated = original.rename(root / "relocated.jsonl")
+                original.write_text(json.dumps({**row, "Rating": 1600}) + "\n")
+                self.assertTrue(
+                    torch.load(checkpoint, weights_only=True)["swanlab_run_id"]
+                )
+                for name, probe in (("changed", original), ("omitted", None)):
+                    with self.subTest(name=name), self.assertRaises(ValueError):
+                        run(name, probe, resume=checkpoint)
+                self.assertEqual(
+                    run("relocated", relocated, resume=checkpoint)["updates"], 2
+                )
+                self.assertEqual(
+                    run("untracked", original, resume=checkpoint, track=False)[
+                        "updates"
+                    ],
+                    2,
+                )
+                run("unprobed", None, stop_after_update=1)
+                unprobed = root / "unprobed" / "checkpoint.pth"
+                self.assertEqual(
+                    run("new-probe", original, resume=unprobed)["updates"], 2
+                )
+        finally:
+            if previous_mode is None:
+                os.environ.pop("SWANLAB_MODE", None)
+            else:
+                os.environ["SWANLAB_MODE"] = previous_mode
 
     def test_validation_final_metrics_and_read_only_training_probe(self):
         board_tokens = encode_board(rules.STARTING_FEN).tolist()
@@ -436,8 +654,9 @@ class ProbeTests(unittest.TestCase):
 
             previous_mode = os.environ.get("SWANLAB_MODE")
             os.environ["SWANLAB_MODE"] = "offline"
+            recorder = Recorder()
             try:
-                swanlab.merge_callbacks([Recorder()])
+                swanlab.merge_callbacks(recorder)
                 torch.manual_seed(23)
                 probed_model = PonderaModel(**TINY_MODEL)
                 probed = train(
@@ -450,6 +669,7 @@ class ProbeTests(unittest.TestCase):
                     probe_puzzles=probe_file,
                 )
             finally:
+                global_callbacker.remove_callback(recorder.name)
                 if previous_mode is None:
                     os.environ.pop("SWANLAB_MODE", None)
                 else:

@@ -1,7 +1,6 @@
 """Fit a trace dictionary and encode stored base atoms directly to memory maps."""
 
 import fcntl
-import io
 import json
 import multiprocessing
 import os
@@ -9,7 +8,7 @@ import shutil
 import time
 from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict
 from itertools import islice
 from pathlib import Path
@@ -63,8 +62,12 @@ def merge_and_encode(source, output, config, *, max_document_tokens=131_072):
         document["timing"]["encoding_seconds"] = summary["seconds"]
         document["timing"]["workflow_seconds"] = time.monotonic() - started
         document["timing"]["workflow_peak_rss_bytes"] = peak_rss_bytes()
-        (profile / "curve.json").write_text(json.dumps(document, indent=2) + "\n")
-        (profile / "profile.md").write_text(render_report(document))
+        write_manifest(profile / "curve.json", document, durable=True)
+        with (profile / "profile.md").open("w", encoding="utf-8") as handle:
+            handle.write(render_report(document))
+            handle.flush()
+            os.fsync(handle.fileno())
+        _sync_directory(profile)
 
     with _encoding_lock(output):
         document, dictionary = _fitted_dictionary(
@@ -87,10 +90,14 @@ def checkpoint_path(output):
     return Path(output).parent / f"{Path(output).name}.fit-checkpoint.json"
 
 
-def _source_key(source, manifest):
+def _source_key(source, manifest, sources):
     if dataset_id := manifest.get("dataset_id"):
         return {"dataset_id": dataset_id}
-    return {"path": str(Path(source).resolve())}
+    files = []
+    for path, _, _ in sources:
+        stats = path.stat()
+        files.append([str(path.relative_to(source)), stats.st_size, stats.st_mtime_ns])
+    return {"path": str(source.resolve()), "files": files}
 
 
 def _fitted_dictionary(checkpoint, source, vocab_size, settings, options):
@@ -111,7 +118,8 @@ def _fitted_dictionary(checkpoint, source, vocab_size, settings, options):
     fitting["merge_boundaries"] = MERGE_BOUNDARIES
     fitting["input"] = "stored_atoms_in_release_order"
     source = Path(source).resolve()
-    fitting["source"] = _source_key(source, read_release(source))
+    manifest = read_release(source)
+    fitting["source"] = _source_key(source, manifest, parquet_sources(source, manifest))
     if checkpoint.exists():
         record = json.loads(checkpoint.read_text())
         if record.get("settings") != fitting:
@@ -137,12 +145,14 @@ def _fitted_dictionary(checkpoint, source, vocab_size, settings, options):
     return document, dictionary
 
 
-def _encode_shard(encoder, path, expected_rows, batch_size):
+def _encode_shard(encoder, path, expected_rows, batch_size, pending_path):
     columns = ["fen", "repetition", "presentation", "split"]
-    stream = io.BytesIO()
     offsets, splits, presentations = [0], [], []
     base_atoms = trace_tokens = 0
-    with open_trace_shard(path, expected_rows, columns) as file:
+    with (
+        open_trace_shard(path, expected_rows, columns) as file,
+        pending_path.open("wb") as stream,
+    ):
         for rows, atom_ids in iter_atom_batches(file, columns, batch_size):
             for row, atoms in zip(rows, atom_ids, strict=True):
                 label = row["split"]
@@ -157,10 +167,10 @@ def _encode_shard(encoder, path, expected_rows, batch_size):
                 presentations.append(PRESENTATION_CODES[row["presentation"]])
                 base_atoms += len(atoms)
                 trace_tokens += len(trace)
-    if len(splits) != expected_rows:
-        raise ValueError(f"Shard row count differs from its release: {path}")
+        if len(splits) != file.metadata.num_rows:
+            raise ValueError(f"Encoded row count differs from Parquet metadata: {path}")
     return (
-        stream.getvalue(),
+        pending_path,
         np.asarray(offsets[1:], dtype=np.int64),
         bytes(splits),
         bytes(presentations),
@@ -258,9 +268,10 @@ def _encode_dataset(
     workspace = output.with_name(f".{output.name}.encoding")
     dataset = workspace / "packed"
     marker = workspace / "progress.json"
+    sources = list(parquet_sources(source, manifest))
     identity = {
         "format_version": PACKED_FORMAT_VERSION,
-        "source": _source_key(source, manifest),
+        "source": _source_key(source, manifest, sources),
         "grammar_version": TRACE_GRAMMAR_VERSION,
         "tokenizer_version": CHESS_TOKENIZER_VERSION,
         "merge_boundaries": MERGE_BOUNDARIES,
@@ -277,9 +288,17 @@ def _encode_dataset(
         dataset.mkdir(parents=True, exist_ok=True)
         progress = dict(shards=0, documents=0, tokens=0, base_atoms=0, trace_tokens=0)
     reused = progress["shards"]
+    if reused > len(sources):
+        raise ValueError(
+            f"Encoding progress exceeds the source shard count: {workspace}"
+        )
+    pending = workspace / ".pending"
+    if pending.exists():
+        shutil.rmtree(pending)
+    pending.mkdir()
     tasks = (
-        (path.resolve(), expected, batch_size)
-        for path, expected, _ in islice(parquet_sources(source, manifest), reused, None)
+        (path.resolve(), expected, batch_size, pending / f"{uuid4().hex}.u16")
+        for path, expected, _ in islice(sources, reused, None)
     )
     _append_shards(dataset, marker, identity, progress, tasks, workers, dictionary)
     if not progress["documents"]:
@@ -352,19 +371,24 @@ def _append_shards(dataset, marker, identity, progress, tasks, workers, dictiona
             _sync_directory(marker.parent.parent)
             offsets.write(np.zeros(1, dtype=np.int64).tobytes())
             _commit_encoding(marker, identity, progress, files)
+        encoded = stack.enter_context(
+            closing(_encoded_shards(tasks, workers, dictionary))
+        )
         for (
-            stream,
+            pending_path,
             boundaries,
             labels,
             modes,
             base_atoms,
             trace_tokens,
-        ) in _encoded_shards(tasks, workers, dictionary):
-            tokens.write(stream)
+        ) in encoded:
+            with pending_path.open("rb") as stream:
+                shutil.copyfileobj(stream, tokens)
             offsets.write((boundaries + position).tobytes())
             splits.write(labels)
             presentations.write(modes)
-            position += len(stream) // 2
+            pending_path.unlink()
+            position = tokens.tell() // 2
             progress["shards"] += 1
             progress["documents"] += len(labels)
             progress["tokens"] = position
