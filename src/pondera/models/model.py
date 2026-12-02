@@ -14,6 +14,7 @@ from pondera.models.loop_message import LoopMessage
 from pondera.models.move_head import FactorizedMoveHead
 from pondera.models.navigation import navigation_sources, navigation_table
 from pondera.models.softmax import CausalSelfAttention, RMSNorm, situ_glu
+from pondera.models.stack_topology import prepare_stack_kda, prepare_tree_attention
 from pondera.models.temporal_navigation import NavigationRead
 
 
@@ -28,11 +29,15 @@ class Block(nn.Module):
         *,
         kda_readout_gate=False,
         kda_signed_beta=False,
+        kda_stack_heads=0,
+        tree_attention=False,
     ):
         super().__init__()
         self.norm_attention = RMSNorm(width)
         self.attention = (
-            CausalSelfAttention(width, num_heads, num_kv_heads)
+            CausalSelfAttention(
+                width, num_heads, num_kv_heads, tree_attention=tree_attention
+            )
             if attention == "softmax"
             else KimiDeltaAttention(
                 width,
@@ -40,6 +45,7 @@ class Block(nn.Module):
                 num_kv_heads,
                 readout_gate=kda_readout_gate,
                 signed_beta=kda_signed_beta,
+                stack_heads=kda_stack_heads,
             )
         )
         self.norm_ffn = RMSNorm(width)
@@ -63,6 +69,10 @@ class PonderaModel(nn.Module):
         self.block_configs = tuple(
             block for segment in segments for block in segment.blocks
         )
+        self.kda_stack_heads = settings.get("kda_stack_heads", 0)
+        self.has_tree_attention = any(
+            spec.tree_attention for spec in self.block_configs
+        )
         self.segment_sizes = tuple(len(segment.blocks) for segment in segments)
         self.repetitions = tuple(segment.repeat for segment in segments)
         self.loop_segments = tuple(
@@ -84,6 +94,8 @@ class PonderaModel(nn.Module):
                 spec.attention,
                 kda_readout_gate=settings.get("kda_readout_gate", False),
                 kda_signed_beta=settings.get("kda_signed_beta", False),
+                kda_stack_heads=self.kda_stack_heads,
+                tree_attention=spec.tree_attention,
             )
             for segment in segments
             for spec in segment.blocks
@@ -159,13 +171,16 @@ class PonderaModel(nn.Module):
             *self.repetitions[index + 1 :],
         )
 
+    @property
+    def needs_tokenizer(self) -> bool:
+        return bool(self.navigation or self.kda_stack_heads or self.has_tree_attention)
+
     def bind_tokenizer(self, dictionary):
-        if self.navigation:
-            self._navigation_table = navigation_table(dictionary)
-            if len(self._navigation_table) != self.vocab_size:
-                raise ValueError(
-                    "Navigation dictionary must match the model vocabulary"
-                )
+        if self.needs_tokenizer:
+            table = navigation_table(dictionary)
+            if len(table) != self.vocab_size:
+                raise ValueError("Tokenizer dictionary must match the model vocabulary")
+            self._navigation_table = table
 
     def prepare_navigation(self, tokens, boundaries):
         if self._navigation_table is None:
@@ -216,6 +231,8 @@ class PonderaModel(nn.Module):
         cache,
         navigation_reads,
         host_tokens,
+        stack_plan,
+        tree_plan,
         message,
     ):
         block = self.blocks[index]
@@ -231,20 +248,28 @@ class PonderaModel(nn.Module):
             x = self.loop_messages[segment][sublayer](x, previous)
         x = block.norm_attention(x)
         attention = block.attention
+        options = {}
+        if spec.tree_attention or (spec.attention == "kda" and self.kda_stack_heads):
+            if prepared is None:
+                options = {"host_tokens": host_tokens, "table": self._navigation_table}
+            elif spec.tree_attention:
+                options = {"tree_plan": tree_plan}
+            else:
+                options = {"stack_plan": stack_plan}
         if spec.value_source == "token_embedding":
             q, k, v = attention._project(x, value_input=token_values)
             if prepared is None:
                 attended, attention_cache = attention.attend_projected_cached(
-                    q, k, v, cu_seqlens, attention_cache
+                    q, k, v, cu_seqlens, attention_cache, **options
                 )
             else:
-                attended = attention.attend_projected(q, k, v, prepared)
+                attended = attention.attend_projected(q, k, v, prepared, **options)
         elif prepared is None:
             attended, attention_cache = attention.forward_cached(
-                x, cu_seqlens, attention_cache
+                x, cu_seqlens, attention_cache, **options
             )
         else:
-            attended = attention(x, prepared)
+            attended = attention(x, prepared, **options)
         residual = residual + attended
         x = self._read(depth_position + 1, residual, sources, group_start)
         if message is not None:
@@ -269,6 +294,8 @@ class PonderaModel(nn.Module):
         caches=None,
         navigation_reads=None,
         host_tokens=None,
+        stack_plan=None,
+        tree_plan=None,
     ):
         prepared = None
         if not cached:
@@ -329,6 +356,8 @@ class PonderaModel(nn.Module):
                         next(incoming),
                         navigation_reads,
                         host_tokens,
+                        stack_plan,
+                        tree_plan,
                         message,
                     )
                     if recompute:
@@ -387,20 +416,42 @@ class PonderaModel(nn.Module):
         x = self._read(len(self.depth_reads), residual, sources, partial_start)
         return self.head(self.norm(x)), tuple(outgoing)
 
-    def forward(self, input_ids, cu_seqlens, *, navigation_reads=None):
-        if self.navigation and navigation_reads is None:
-            navigation_reads = self.prepare_navigation(
-                input_ids.detach().cpu().numpy(), cu_seqlens
+    def forward(
+        self, input_ids, cu_seqlens, *, navigation_reads=None, host_tokens=None
+    ):
+        stack_plan = tree_plan = None
+        if self.needs_tokenizer:
+            table = self._navigation_table
+            if table is None:
+                raise ValueError("Bind the model tokenizer before using trace topology")
+            host_np = (
+                input_ids.detach().cpu().numpy()
+                if host_tokens is None
+                else np.asarray(host_tokens)
             )
-        return self._execute(input_ids, cu_seqlens, navigation_reads=navigation_reads)[
-            0
-        ]
+            if self.navigation and navigation_reads is None:
+                navigation_reads = self.prepare_navigation(host_np, cu_seqlens)
+            if self.kda_stack_heads:
+                stack_plan = prepare_stack_kda(
+                    host_np, cu_seqlens, table, input_ids.device
+                )
+            if self.has_tree_attention:
+                tree_plan = prepare_tree_attention(
+                    host_np, cu_seqlens, table, input_ids.device
+                )
+        return self._execute(
+            input_ids,
+            cu_seqlens,
+            navigation_reads=navigation_reads,
+            stack_plan=stack_plan,
+            tree_plan=tree_plan,
+        )[0]
 
     def forward_cached(self, input_ids, cu_seqlens, caches=None, *, host_tokens=None):
         cu_seqlens = torch.as_tensor(cu_seqlens, dtype=torch.int32)
-        if self.navigation:
+        if self.needs_tokenizer:
             if self._navigation_table is None:
-                raise ValueError("Bind the model tokenizer before using navigation")
+                raise ValueError("Bind the model tokenizer before using trace topology")
             if host_tokens is None:
                 host_tokens = input_ids.detach().cpu().tolist()
         return self._execute(

@@ -55,10 +55,8 @@ def evaluate_loss(
         labels = torch.as_tensor(batch["labels"], dtype=torch.long, device=device)
         offsets = batch["cu_seqlens"].tolist()
         options = {}
-        if predictor.model.navigation:
-            options["navigation_reads"] = predictor.model.prepare_navigation(
-                batch["input_ids"], offsets
-            )
+        if predictor.model.needs_tokenizer:
+            options["host_tokens"] = batch["input_ids"]
         with torch.autocast(
             device_type=device_type,
             dtype=torch.bfloat16,

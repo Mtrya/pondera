@@ -9,6 +9,7 @@ class BlockConfig:
     group_end: bool = False
     navigation: bool = False
     value_source: str = "hidden"
+    tree_attention: bool = False
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ MODEL_SETTINGS = {
     "factorized_move_head",
     "kda_readout_gate",
     "kda_signed_beta",
+    "kda_stack_heads",
     "loop_gate_rank",
 }
 
@@ -54,10 +56,11 @@ def _parse_block(block):
     if (
         not isinstance(block, dict)
         or "attention" not in block
-        or set(block) - {"attention", "group_end", "navigation", "value_source"}
+        or set(block)
+        - {"attention", "group_end", "navigation", "value_source", "tree_attention"}
     ):
         raise ValueError(
-            "A block requires attention and accepts group_end, navigation, and value_source"
+            "A block requires attention and accepts group_end, navigation, value_source, and tree_attention"
         )
     result = BlockConfig(**block)
     if result.attention not in ("kda", "softmax"):
@@ -68,6 +71,10 @@ def _parse_block(block):
         raise ValueError("Block value_source must be hidden or token_embedding")
     if result.value_source == "token_embedding" and result.attention != "softmax":
         raise ValueError("token_embedding values require a softmax block")
+    if type(result.tree_attention) is not bool:
+        raise ValueError("Block tree_attention must be a boolean")
+    if result.tree_attention and result.attention != "softmax":
+        raise ValueError("tree_attention requires a softmax block")
     return result
 
 
@@ -97,4 +104,14 @@ def validate_model_config(config):
         rank = config["loop_gate_rank"]
         if type(rank) is not int or rank < 1:
             raise ValueError("[model] loop_gate_rank must be a positive integer")
-    return _parse_segments(config.get("segments"))
+    stack_heads = config.get("kda_stack_heads", 0)
+    if type(stack_heads) is not int or not 0 <= stack_heads <= config["num_heads"]:
+        raise ValueError(
+            "[model] kda_stack_heads must be an integer from 0 to num_heads"
+        )
+    segments = _parse_segments(config.get("segments"))
+    if config["num_kv_heads"] < 2 and any(
+        block.tree_attention for segment in segments for block in segment.blocks
+    ):
+        raise ValueError("tree_attention requires at least two KV heads")
+    return segments

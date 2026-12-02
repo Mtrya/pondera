@@ -5,18 +5,36 @@ import unittest
 from importlib.util import find_spec
 
 import torch
+from torch.nn import functional as F
 
+from pondera.chess import _rules as rules
+from pondera.chess.codec import encode_board
+from pondera.chess.merge import MergeDictionary
+from pondera.chess.vocabulary import (
+    BACK,
+    BOARD,
+    CHESS_VOCAB_SIZE,
+    DEPTH,
+    END,
+    FINAL,
+    MOVE,
+    RESET,
+    UCI_MOVE_TO_IDX,
+    VALUE,
+)
 from pondera.models import PonderaModel
 from pondera.models.block_attn_res import DepthRead, summarize
 from pondera.models.config import validate_model_config
-from pondera.models.delta import KimiDeltaAttention
+from pondera.models.delta import KimiDeltaAttention, delta_attention
 from pondera.models.internals import Internals, attach, detach
+from pondera.models.navigation import navigation_table
 from pondera.models.softmax import (
     CausalSelfAttention,
     eager_varlen_attention,
     situ_glu,
     varlen_attention,
 )
+from pondera.models.stack_topology import prepare_stack_kda, prepare_tree_attention
 from pondera.training.muon import split_parameters
 
 MODEL = dict(
@@ -676,6 +694,299 @@ class LoopExecutionTests(unittest.TestCase):
                         rtol=1e-3,
                         atol=1e-4,
                     )
+
+
+def stack_trace():
+    def move(uci):
+        return MOVE + UCI_MOVE_TO_IDX[uci]
+
+    board = rules.Board()
+    tokens = [BOARD, *encode_board(board.fen()).tolist()]
+    root = tuple(range(len(tokens)))
+    paths = [root[: t + 1] for t in root]
+    reads, positions = set(), {}
+    dictionary = MergeDictionary([(move("d2d4"), move("d7d5"))])
+
+    def token(name, atom, prefix, *, read=False):
+        index = len(tokens)
+        positions[name] = index
+        tokens.append(atom)
+        path = prefix if read else (*prefix, index)
+        paths.append(path)
+        if read:
+            reads.add(index)
+        return path
+
+    token("depth", DEPTH, root, read=True)
+    e4 = token("e4", move("e2e4"), root)
+    board.push_uci("e2e4")
+    e4 = token("board", BOARD, e4)
+    for i, atom in enumerate(encode_board(board.fen()).tolist()):
+        e4 = token(f"board_{i}", atom, e4)
+    e5 = token("e5", move("e7e5"), e4)
+    nf3 = token("nf3", move("g1f3"), e5)
+    token("value", VALUE + 2, nf3)
+    token("back_to_e5", BACK, e5, read=True)
+    token("back_to_e4", BACK, e4, read=True)
+    c5 = token("c5", move("c7c5"), e4)
+    token("c5_value", VALUE + 3, c5)
+    token("reset", RESET, root, read=True)
+    d4_d5 = token("composite", dictionary.token_id(0), root)
+    token("composite_value", VALUE + 4, d4_d5)
+    token("back_to_d4", BACK, d4_d5, read=True)
+    token("back_to_root", BACK, root, read=True)
+    token("root_nf3", move("g1f3"), root)
+    final = token("final", FINAL, root)
+    decision = token("decision", move("e2e4"), final)
+    evaluation = token("evaluation", VALUE + 5, decision)
+    pv = token("pv_e5", move("e7e5"), evaluation)
+    pv = token("pv_nf3", move("g1f3"), pv)
+    token("end", END, pv)
+    return torch.tensor(tokens), dictionary, paths, reads, positions
+
+
+class StackTopologyTests(unittest.TestCase):
+    def setUp(self):
+        torch.set_num_threads(1)
+        torch.manual_seed(42)
+        self.ids, self.dictionary, self.paths, self.reads, self.positions = (
+            stack_trace()
+        )
+        self.table = navigation_table(self.dictionary)
+
+    def test_stack_kda_matches_chronological_active_paths_and_gradients(self):
+        stack = KimiDeltaAttention(8, 2, 1, stack_heads=2)
+        chron = KimiDeltaAttention(8, 2, 1)
+        chron.load_state_dict(stack.state_dict(), strict=True)
+        x = torch.randn(len(self.ids), 8)
+        boundaries = [0, len(x)]
+        plan = prepare_stack_kda(self.ids.tolist(), boundaries, self.table, x.device)
+        actual = stack(x, stack.prepare(boundaries, x.device), stack_plan=plan)
+
+        expected = []
+        for t, path in enumerate(self.paths):
+            prefix = x[list(path)]
+            cu = [0, len(prefix)]
+            if t not in self.reads:
+                output = chron(prefix, chron.prepare(cu, x.device))[-1:]
+            else:
+                _, (state, _) = chron.forward_cached(prefix, cu)
+                sequence = torch.cat((prefix, x[t : t + 1]))
+                q = chron.q_conv(
+                    chron.q(sequence), chron.prepare([0, len(sequence)], x.device)
+                )[-1:].view(1, 2, 4)
+                # Ordinary KDA with zero decay and write gate reads the prefix memory.
+                zero = torch.zeros_like(q)
+                memory, _ = delta_attention(
+                    q,
+                    zero,
+                    zero,
+                    zero,
+                    zero[..., 0],
+                    chron.prepare([0, 1], x.device),
+                    cache=state,
+                )
+                output = chron._output(x[t : t + 1], memory)
+            expected.append(output)
+
+        expected = torch.cat(expected)
+        torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
+        upstream = torch.randn_like(actual)
+        actual.backward(upstream)
+        expected.backward(upstream)
+        for (name, param), reference in zip(
+            stack.named_parameters(), chron.parameters(), strict=True
+        ):
+            with self.subTest(parameter=name):
+                torch.testing.assert_close(
+                    param.grad, reference.grad, rtol=2e-4, atol=2e-5
+                )
+
+    @torch.no_grad()
+    def test_tree_attention_matches_sdpa_and_ignores_popped_siblings(self):
+        attention = CausalSelfAttention(24, 6, 3, tree_attention=True)
+        attention.o.weight.copy_(torch.eye(24))
+        length = len(self.ids)
+        q, k, v = (torch.randn(length, heads, 4) for heads in (6, 3, 3))
+        plan = prepare_tree_attention(
+            self.ids.tolist(), [0, length], self.table, q.device
+        )
+        prepared = attention.prepare([0, length], q.device)
+        actual = attention.attend_projected(q, k, v, prepared, tree_plan=plan).view(
+            length, 6, 4
+        )
+
+        for t, path in enumerate(self.paths):
+            active = [*path, t] if t in self.reads else list(path)
+            expected = F.scaled_dot_product_attention(
+                q[t : t + 1, 4:].transpose(0, 1),
+                k[active, 2:].repeat_interleave(2, dim=1).transpose(0, 1),
+                v[active, 2:].repeat_interleave(2, dim=1).transpose(0, 1),
+            )
+            torch.testing.assert_close(
+                actual[t, 4:], expected[:, 0], rtol=2e-6, atol=2e-6
+            )
+        expected_chron = F.scaled_dot_product_attention(
+            q[:, :4].transpose(0, 1),
+            k[:, :2].repeat_interleave(2, dim=1).transpose(0, 1),
+            v[:, :2].repeat_interleave(2, dim=1).transpose(0, 1),
+            is_causal=True,
+        ).transpose(0, 1)
+        torch.testing.assert_close(actual[:, :4], expected_chron)
+
+        popped = [self.positions[name] for name in ("e5", "nf3", "value")]
+        later = [
+            self.positions[name]
+            for name in ("back_to_e4", "c5", "reset", "composite", "final", "pv_e5")
+        ]
+        changed_k, changed_v = k.clone(), v.clone()
+        changed_k[popped] += 10
+        changed_v[popped] -= 10
+        changed = attention.attend_projected(
+            q, changed_k, changed_v, prepared, tree_plan=plan
+        ).view(length, 6, 4)
+        torch.testing.assert_close(
+            changed[later, 4:], actual[later, 4:], rtol=0, atol=0
+        )
+        self.assertFalse(torch.equal(changed[later, :4], actual[later, :4]))
+
+    @torch.no_grad()
+    def test_topology_cached_packed_and_causal_model_execution(self):
+        ids = self.ids
+        length = len(ids)
+        other = torch.tensor([3, 1, 4, BACK, FINAL])
+        packed = torch.cat((ids, other))
+        cu = [0, length, len(packed)]
+        for stack_heads, tree in ((2, False), (0, True), (2, True)):
+            with self.subTest(stack_heads=stack_heads, tree_attention=tree):
+                combined = bool(stack_heads and tree)
+                model = PonderaModel(
+                    **{
+                        **MODEL,
+                        "vocab_size": CHESS_VOCAB_SIZE + len(self.dictionary),
+                        "kda_stack_heads": stack_heads,
+                        "kda_readout_gate": combined,
+                        "kda_signed_beta": combined,
+                        "segments": [
+                            MODEL["segments"][0],
+                            {
+                                "repeat": 2,
+                                "blocks": [
+                                    "kda",
+                                    {
+                                        "attention": "softmax",
+                                        "group_end": True,
+                                        "tree_attention": tree,
+                                        "navigation": combined,
+                                        "value_source": "token_embedding"
+                                        if combined
+                                        else "hidden",
+                                    },
+                                ],
+                            },
+                        ],
+                    }
+                ).eval()
+                model.bind_tokenizer(self.dictionary)
+                for read in model.navigation.values():
+                    read.query.normal_(std=0.2)
+                actual = model(packed, cu, host_tokens=packed.numpy())
+                full = model(ids, [0, length])
+                separate = torch.cat((full, model(other, [0, len(other)])))
+                torch.testing.assert_close(actual, separate, rtol=2e-5, atol=4e-6)
+
+                cut = self.positions["c5"]
+                changed = packed.clone()
+                changed[cut:length] = FINAL
+                changed[length:] = VALUE
+                altered = model(changed, cu)
+                torch.testing.assert_close(
+                    actual[:cut], altered[:cut], rtol=2e-5, atol=4e-6
+                )
+                changed[length:] = other
+                torch.testing.assert_close(
+                    actual[length:], model(changed, cu)[length:], rtol=0, atol=0
+                )
+
+                for start in (
+                    1,
+                    self.positions["board"] + 1,
+                    self.positions["composite"] + 1,
+                ):
+                    prefix, cache = model.forward_cached(ids[:start], [0, start])
+                    steps = [prefix]
+                    for index in range(start, length):
+                        step, cache = model.forward_cached(
+                            ids[index : index + 1],
+                            [0, index + 1],
+                            cache,
+                            host_tokens=ids[index : index + 1].tolist(),
+                        )
+                        steps.append(step)
+                    torch.testing.assert_close(
+                        torch.cat(steps), full, rtol=3e-5, atol=5e-6
+                    )
+
+                pop = self.positions["back_to_d4"]
+                _, cache = model.forward_cached(ids[:pop], [0, pop])
+                model.forward_cached(ids[pop : pop + 1], [0, pop + 1], cache)
+                alternative = torch.tensor([VALUE])
+                from_saved, _ = model.forward_cached(alternative, [0, pop + 1], cache)
+                alternative_full = model(
+                    torch.cat((ids[:pop], alternative)), [0, pop + 1]
+                )
+                torch.testing.assert_close(
+                    from_saved, alternative_full[-1:], rtol=3e-5, atol=5e-6
+                )
+
+    def test_topology_validation(self):
+        config = {key: value for key, value in MODEL.items() if key != "vocab_size"}
+        for heads in (-1, config["num_heads"] + 1, True):
+            with self.subTest(kda_stack_heads=heads), self.assertRaises(ValueError):
+                validate_model_config({**config, "kda_stack_heads": heads})
+        for kind, tree, kv_heads in (
+            ("kda", True, 2),
+            ("softmax", 1, 2),
+            ("softmax", True, 1),
+        ):
+            with (
+                self.subTest(kind=kind, tree=tree, kv_heads=kv_heads),
+                self.assertRaises(ValueError),
+            ):
+                validate_model_config(
+                    {
+                        **config,
+                        "num_kv_heads": kv_heads,
+                        "segments": [
+                            {"blocks": [{"attention": kind, "tree_attention": tree}]},
+                        ],
+                    }
+                )
+
+    def test_explicitly_disabled_options_match_omitted_options_bitwise(self):
+        default = PonderaModel(**MODEL)
+        segments = [
+            {
+                **segment,
+                "blocks": [
+                    (dict(attention=block) if isinstance(block, str) else block)
+                    | {"tree_attention": False}
+                    for block in segment["blocks"]
+                ],
+            }
+            for segment in MODEL["segments"]
+        ]
+        disabled = PonderaModel(**{**MODEL, "segments": segments, "kda_stack_heads": 0})
+        disabled.load_state_dict(default.state_dict(), strict=True)
+        ids, cu = packed_ids()
+        expected, actual = default(ids, cu), disabled(ids, cu)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        expected.sum().backward()
+        actual.sum().backward()
+        for left, right in zip(
+            default.parameters(), disabled.parameters(), strict=True
+        ):
+            torch.testing.assert_close(left.grad, right.grad, rtol=0, atol=0)
 
 
 class NPUAttentionTests(unittest.TestCase):
