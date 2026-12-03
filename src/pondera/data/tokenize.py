@@ -15,6 +15,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import numpy as np
+import pyarrow.parquet as pq
 
 from pondera.chess.codec import encode_board
 from pondera.chess.merge import MergeDictionary
@@ -24,7 +25,9 @@ from pondera.data.dataset import (
     load_manifest,
     open_trace_shard,
     parquet_sources,
+    presentation_column,
     read_release,
+    row_presentation,
     write_manifest,
 )
 from pondera.data.packing import PACKED_FORMAT_VERSION, PRESENTATION_CODES, SPLIT_CODES
@@ -146,7 +149,8 @@ def _fitted_dictionary(checkpoint, source, vocab_size, settings, options):
 
 
 def _encode_shard(encoder, path, expected_rows, batch_size, pending_path):
-    columns = ["fen", "repetition", "presentation", "split"]
+    pres_col = presentation_column(pq.read_schema(path))
+    columns = ["fen", "repetition", pres_col, "split"]
     offsets, splits, presentations = [0], [], []
     base_atoms = trace_tokens = 0
     with (
@@ -164,7 +168,7 @@ def _encode_shard(encoder, path, expected_rows, batch_size, pending_path):
                 stream.write(trace.astype(np.uint16).tobytes())
                 offsets.append(offsets[-1] + len(board) + len(trace))
                 splits.append(SPLIT_CODES[label])
-                presentations.append(PRESENTATION_CODES[row["presentation"]])
+                presentations.append(PRESENTATION_CODES[row_presentation(row)])
                 base_atoms += len(atoms)
                 trace_tokens += len(trace)
         if len(splits) != file.metadata.num_rows:

@@ -17,9 +17,17 @@ from trace_fixtures import read_release_rows, trace_config_text
 from pondera.chess import _rules as rules
 from pondera.chess.merge import MergeDictionary
 from pondera.chess.vocabulary import DEPTH, FINAL
-from pondera.data.config import FAITHFUL_STYLES, load_config, parse_recipe
+from pondera.data.config import (
+    FAITHFUL_MODES,
+    RefutedConfig,
+    ReorderConfig,
+    TraversalConfig,
+    load_config,
+    parse_recipe,
+)
 from pondera.data.dataset import (
     load_manifest,
+    row_presentation,
     write_manifest,
     write_trace_rows,
 )
@@ -110,7 +118,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.result["shards"], 3)
         release = load_manifest(self.release / "release.json")
         self.assertEqual([shard["rows"] for shard in release["shards"]], [2, 2, 1])
-        self.assertEqual(release["format_version"], 13)
+        self.assertEqual(release["format_version"], 14)
         self.assertEqual(release["grammar_version"], 3)
         self.assertEqual(release["teacher"]["schema_version"], 3)
         self.assertEqual(
@@ -138,7 +146,6 @@ class ReleaseTests(unittest.TestCase):
     def test_hf_columns_preserve_the_shared_scalar_contract(self):
         expected = {
             "fen": pa.string(),
-            "presentation": pa.string(),
             "repetition": pa.int16(),
             "turn": pa.string(),
             "teacher_depth": pa.int16(),
@@ -147,6 +154,7 @@ class ReleaseTests(unittest.TestCase):
             "final_move": pa.string(),
             "final_value": pa.float32(),
             "mate_distance": pa.int16(),
+            "synthesis": pa.string(),
             "source": pa.string(),
         }
         for shard in load_manifest(self.release / "release.json")["shards"]:
@@ -710,7 +718,7 @@ class WideReleaseTests(unittest.TestCase):
             records = read_release_rows(base / "release")
             self.assertEqual(
                 {
-                    row["root_id"]: row["presentation"]
+                    row["root_id"]: row_presentation(row)
                     for row in (record["row"] for record in records.values())
                 },
                 {root["root_id"]: root["presentation"] for root in roots},
@@ -830,19 +838,50 @@ joint = [{width = 1, depth = 4, probability = 1.0}]
                 config,
                 synthesis=replace(
                     config.synthesis,
-                    styles=FAITHFUL_STYLES,
-                    sibling_reorder_p=0.0,
-                    refuted_drop_all_p=0.0,
-                    refuted_keep_all_p=1.0,
+                    traversal=TraversalConfig(modes=FAITHFUL_MODES),
+                    reorder=ReorderConfig(probability=0.0),
+                    refuted=RefutedConfig(drop_all=0.0, keep_all=1.0),
                 ),
             )
             release_dir = run / "release"
             produce_shards(
                 roots, release_dir, faithful, sidecar_for_root=provider, workers=1
             )
+            # Rewrite shard to legacy v13 schema (presentation column, no synthesis).
+            shard_path = release_dir / "shard-000000" / "data.parquet"
+            table = pq.read_table(shard_path)
+            legacy_rows = []
+            for row in table.to_pylist():
+                pres = json.loads(row.pop("synthesis"))["presentation"]
+                row["presentation"] = pres
+                legacy_rows.append(row)
+            legacy_schema = pa.schema(
+                [
+                    ("presentation", pa.string())
+                    if field.name == "synthesis"
+                    else field
+                    for field in table.schema
+                ]
+            )
+            pq.write_table(
+                pa.Table.from_pylist(legacy_rows, schema=legacy_schema), shard_path
+            )
             release_path = release_dir / "release.json"
             manifest = load_manifest(release_path)
+            manifest["format_version"] = 13
             manifest["grammar_version"] = 2
+            manifest["board"] = {
+                "board_descent_hazard": 0.15,
+                "board_frontier_p": 0.5,
+            }
+            manifest["presentation"] = {
+                "zero": 0.1,
+                "full": 0.5,
+                "random": 0.4,
+                "last_root": 0.0,
+                "random_min_fraction": 0.05,
+                "random_max_fraction": 0.95,
+            }
             manifest["synthesis"] = {
                 "confirmatory_repetition": "faithful",
                 "claim_draw": True,
@@ -869,12 +908,14 @@ joint = [{width = 1, depth = 4, probability = 1.0}]
             for row in rows:
                 if row["source"] is not None:
                     row["source"] = json.loads(row["source"])
+                meta = json.loads(row["synthesis"])
+                meta["presentation"] = "full"
+                row["synthesis"] = meta
                 tokens = list(row["trace_atom_ids"])
                 suffix = tokens[tokens.index(FINAL) :]
                 corrupted = [DEPTH, *suffix]
                 row["trace_atom_ids"] = corrupted
                 row["trace_atom_count"] = len(corrupted)
-                row["presentation"] = "full"
             write_trace_rows(shard_dir, rows)
             with self.assertRaises(ValueError):
                 validate_release(release_dir, workers=1)
@@ -888,7 +929,9 @@ joint = [{width = 1, depth = 4, probability = 1.0}]
             )
             altered = replace(
                 config,
-                synthesis=replace(config.synthesis, sibling_reorder_p=0.15),
+                synthesis=replace(
+                    config.synthesis, reorder=ReorderConfig(probability=0.15)
+                ),
             )
             with self.assertRaises(ValueError):
                 produce_shards(

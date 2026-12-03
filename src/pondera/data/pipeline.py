@@ -44,10 +44,10 @@ from pondera.chess.vocabulary import (
     VALUE,
 )
 from pondera.data.config import (
-    FAITHFUL_STYLES,
+    FAITHFUL_MODES,
     PRESENTATION_NAMES,
     parse_recipe,
-    parse_styles,
+    parse_traversal_modes,
 )
 from pondera.data.dataset import (
     DATA_FORMAT_VERSION,
@@ -56,6 +56,7 @@ from pondera.data.dataset import (
     load_trace_arrays,
     read_release,
     read_root_rows,
+    row_presentation,
     validate_trace_arrays,
     write_manifest,
     write_trace_rows,
@@ -72,7 +73,7 @@ from pondera.data.trace import (
     decode_sidecar,
     parse_sidecar,
     replay,
-    sample_style,
+    sample_traversal_mode,
     validate_root,
 )
 from pondera.uci_process import UciProcess
@@ -250,7 +251,7 @@ def _write_shard(directory, records, presentations, dropped):
                 {
                     **{name: root[name] for name in ROOT_ROW_FIELDS if name in root},
                     "root_id": root["root_id"],
-                    "presentation": presentation,
+                    "synthesis": row.synthesis,
                     "teacher_width": synthesized.teacher_width,
                     "teacher_depth": synthesized.depth,
                     "trace_text": row.trace_text,
@@ -281,7 +282,7 @@ def _recover_shard(output, index, group):
     roots = [root for root in group if root["root_id"] not in drop_ids]
     published = {"path": final.name, "rows": manifest["rows"]}
     _, rows = _read_shard_metadata(output, published)
-    if [(row["root_id"], row["presentation"]) for row in rows] != [
+    if [(row["root_id"], row_presentation(row)) for row in rows] != [
         (root["root_id"], root["presentation"]) for root in roots
     ]:
         raise ValueError(f"Shard has different roots: {final}")
@@ -503,8 +504,9 @@ def _release_metadata(identity):
 
 FINAL_SUFFIX_OPS = frozenset({"final", "final_evaluate", "final_pv", "end"})
 SEARCH_FIELDS = frozenset({"hash_mb", "timeout_seconds", "syzygy_probe_limit"})
-BOARD_FIELDS = frozenset({"board_descent_hazard", "board_frontier_p"})
-PRESENTATION_FIELDS = frozenset(
+BOARD_FIELDS_LEGACY = frozenset({"board_descent_hazard", "board_frontier_p"})
+BOARD_FIELDS = frozenset({"omit_all", "descent_hazard", "frontier_p"})
+PRESENTATION_FIELDS_LEGACY = frozenset(
     {
         "zero",
         "full",
@@ -514,18 +516,22 @@ PRESENTATION_FIELDS = frozenset(
         "random_max_fraction",
     }
 )
+PRESENTATION_FIELDS = frozenset(
+    {"zero", "full", "random", "last_root", "random_cut_range"}
+)
 SYNTHESIS_FIELDS_V2 = frozenset({"confirmatory_repetition", "claim_draw"})
-SYNTHESIS_FIELDS = frozenset(
+SYNTHESIS_FIELDS = frozenset({"claim_draw", "traversal", "reorder", "refuted", "board"})
+TRAVERSAL_FIELDS = frozenset(
     {
-        "claim_draw",
-        "styles",
-        "sibling_reorder_p",
-        "refuted_drop_all_p",
-        "refuted_keep_all_p",
-        "refuted_min_keep",
-        "refuted_max_keep",
+        "modes",
+        "sparse_extra_rounds",
+        "narrow_candidates",
+        "focused_candidates",
+        "focused_rounds",
     }
 )
+REORDER_FIELDS = frozenset({"probability"})
+REFUTED_FIELDS = frozenset({"drop_all", "keep_all", "partial_keep_range"})
 TEACHER_FIELDS = frozenset({"schema_version", "value_mate", "max_ply"})
 
 
@@ -541,6 +547,22 @@ def _is_probability(value):
         and not isinstance(value, bool)
         and 0.0 <= float(value) <= 1.0
     )
+
+
+def _is_probability_range(value, *, strict=False):
+    if not isinstance(value, list) or len(value) != 2:
+        return False
+    low, high = value
+    if not (_is_probability(low) and _is_probability(high)):
+        return False
+    return float(low) < float(high) if strict else float(low) <= float(high)
+
+
+def _is_int_range(value, minimum=1):
+    if not isinstance(value, list) or len(value) != 2:
+        return False
+    low, high = value
+    return _is_int(low, minimum) and _is_int(high, low)
 
 
 def _release_identity_contract(release, root_count):
@@ -585,13 +607,19 @@ def _release_identity_contract(release, root_count):
         raise ValueError("Release tablebase probe limit is invalid")
 
     board = metadata["board"]
-    if not isinstance(board, dict) or set(board) != BOARD_FIELDS:
+    if not isinstance(board, dict) or set(board) not in (
+        BOARD_FIELDS,
+        BOARD_FIELDS_LEGACY,
+    ):
         raise ValueError("Release BOARD identity is incomplete")
-    if not all(_is_probability(board[name]) for name in BOARD_FIELDS):
+    if not all(_is_probability(value) for value in board.values()):
         raise ValueError("Release BOARD probabilities are invalid")
 
     presentation = metadata["presentation"]
-    if not isinstance(presentation, dict) or set(presentation) != PRESENTATION_FIELDS:
+    if not isinstance(presentation, dict) or set(presentation) not in (
+        PRESENTATION_FIELDS,
+        PRESENTATION_FIELDS_LEGACY,
+    ):
         raise ValueError("Release presentation identity is incomplete")
     fractions = [presentation[name] for name in ("zero", "full", "random", "last_root")]
     if not all(_is_probability(value) for value in fractions):
@@ -603,7 +631,10 @@ def _release_identity_contract(release, root_count):
         for name in PRESENTATION_NAMES
     ):
         raise ValueError("Release presentation fractions differ from the recipe")
-    if not (
+    if "random_cut_range" in presentation:
+        if not _is_probability_range(presentation["random_cut_range"], strict=True):
+            raise ValueError("Release random cut interval is invalid")
+    elif not (
         _is_probability(presentation["random_min_fraction"])
         and _is_probability(presentation["random_max_fraction"])
         and presentation["random_min_fraction"] < presentation["random_max_fraction"]
@@ -626,24 +657,41 @@ def _release_identity_contract(release, root_count):
             raise ValueError("Release synthesis identity is incomplete")
         if not isinstance(synthesis["claim_draw"], bool):
             raise ValueError("Release draw claim setting is invalid")
-        parse_styles(synthesis["styles"])
-        for field in (
-            "sibling_reorder_p",
-            "refuted_drop_all_p",
-            "refuted_keep_all_p",
-            "refuted_min_keep",
-            "refuted_max_keep",
-        ):
-            if not _is_probability(synthesis[field]):
-                raise ValueError(f"Release synthesis {field} is invalid")
+        traversal = synthesis["traversal"]
+        if not isinstance(traversal, dict) or set(traversal) != TRAVERSAL_FIELDS:
+            raise ValueError("Release synthesis traversal identity is incomplete")
+        parse_traversal_modes(traversal["modes"])
         if (
-            float(synthesis["refuted_drop_all_p"])
-            + float(synthesis["refuted_keep_all_p"])
-            > 1.0 + 1e-9
+            not _is_int_range(traversal["sparse_extra_rounds"], 1)
+            or not _is_int_range(traversal["narrow_candidates"], 2)
+            or not _is_int_range(traversal["focused_candidates"], 2)
+            or not _is_int_range(traversal["focused_rounds"], 2)
         ):
-            raise ValueError("Release synthesis refutation probabilities exceed one")
-        if float(synthesis["refuted_min_keep"]) > float(synthesis["refuted_max_keep"]):
-            raise ValueError("Release synthesis refutation keep interval is invalid")
+            raise ValueError("Release synthesis traversal ranges are invalid")
+        reorder = synthesis["reorder"]
+        if (
+            not isinstance(reorder, dict)
+            or set(reorder) != REORDER_FIELDS
+            or not _is_probability(reorder["probability"])
+        ):
+            raise ValueError("Release synthesis reorder identity is invalid")
+        refuted = synthesis["refuted"]
+        if (
+            not isinstance(refuted, dict)
+            or set(refuted) != REFUTED_FIELDS
+            or not _is_probability(refuted["drop_all"])
+            or not _is_probability(refuted["keep_all"])
+            or float(refuted["drop_all"]) + float(refuted["keep_all"]) > 1.0 + 1e-9
+            or not _is_probability_range(refuted["partial_keep_range"])
+        ):
+            raise ValueError("Release synthesis refuted identity is invalid")
+        syn_board = synthesis["board"]
+        if (
+            not isinstance(syn_board, dict)
+            or set(syn_board) != BOARD_FIELDS
+            or not all(_is_probability(value) for value in syn_board.values())
+        ):
+            raise ValueError("Release synthesis board identity is invalid")
 
     root_selection = metadata["root_selection"]
     if (
@@ -693,7 +741,8 @@ def _validate_shard_rows(
     shard,
     presentations,
     recipe,
-    styles,
+    traversal_modes,
+    focused_rounds_max,
     seed,
     expected_roots=None,
 ):
@@ -708,7 +757,7 @@ def _validate_shard_rows(
     presentations_seen = Counter()
     for index, row in enumerate(rows):
         root_id = row.get("root_id")
-        presentation = row.get("presentation")
+        presentation = row_presentation(row)
         if (
             not isinstance(root_id, str)
             or presentation not in presentations
@@ -773,6 +822,8 @@ def _validate_shard_rows(
         if presentation == "zero":
             if final_index:
                 raise ValueError(f"Zero presentation contains thought: {root_id}")
+            if "synthesis" in row and row["synthesis"] != {"presentation": "zero"}:
+                raise ValueError(f"Zero row synthesis metadata is invalid: {root_id}")
         else:
             thought_steps = [step for step in program.steps if step.start < final_index]
             if not thought_steps or not any(
@@ -783,14 +834,24 @@ def _validate_shard_rows(
             narrated_rounds = sum(step.operation == "depth" for step in thought_steps)
             if narrated_rounds > depth:
                 raise ValueError(f"Trace rounds exceed the requested depth: {root_id}")
+            mode = sample_traversal_mode(traversal_modes, seed, root_id)
+            if "synthesis" in row:
+                meta = row["synthesis"]
+                if (
+                    not isinstance(meta, dict)
+                    or meta.get("presentation") != presentation
+                    or not {"traversal", "reorder", "refuted", "board"} <= meta.keys()
+                ):
+                    raise ValueError(
+                        f"Nonzero row synthesis metadata is invalid: {root_id}"
+                    )
             if presentation == "full":
-                style = sample_style(styles, seed, root_id)
                 last_thought = thought_steps[-1]
                 if last_thought.operation != "evaluate" or last_thought.path != ():
                     raise ValueError(
                         f"Complete thought does not end with a root evaluation: {root_id}"
                     )
-                if style == "full_id":
+                if mode == "full_id":
                     if (
                         narrated_rounds != depth
                         or thought_steps[0].operation != "depth"
@@ -798,7 +859,7 @@ def _validate_shard_rows(
                         raise ValueError(
                             f"Trace rounds differ from the requested depth: {root_id}"
                         )
-                elif style == "sparse_id":
+                elif mode == "sparse_id":
                     expected_max = depth if depth <= 3 else depth - 1
                     if (
                         thought_steps[0].operation != "depth"
@@ -807,16 +868,35 @@ def _validate_shard_rows(
                         raise ValueError(
                             f"Sparse trace rounds are out of range: {root_id}"
                         )
-                elif style == "deepest_dfs":
+                elif mode in {
+                    "deepest_full",
+                    "deepest_narrow",
+                    "focused_interleaved",
+                    "focused_per_move",
+                }:
                     if narrated_rounds != 0 or thought_steps[0].operation != "move":
                         raise ValueError(
-                            f"Direct deepest trace contains unexpected DEPTH: {root_id}"
+                            f"Direct trace contains unexpected DEPTH: {root_id}"
                         )
-                elif style == "focused":
-                    max_rounds = 0 if depth == 1 else min(3, depth)
-                    if narrated_rounds > max_rounds:
+                elif mode == "focused_rounds":
+                    max_rounds = 0 if depth == 1 else min(focused_rounds_max, depth)
+                    if narrated_rounds > max_rounds or (
+                        depth > 1 and thought_steps[0].operation != "depth"
+                    ):
                         raise ValueError(
-                            f"Focused trace rounds exceed their bound: {root_id}"
+                            f"Focused trace rounds are out of range: {root_id}"
+                        )
+                if "synthesis" in row:
+                    meta = row["synthesis"]
+                    if meta["board"]["count"] != sum(
+                        step.operation == "board" for step in thought_steps
+                    ):
+                        raise ValueError(
+                            f"Row synthesis board count disagrees with trace: {root_id}"
+                        )
+                    if meta["traversal"]["depth_markers"] != (narrated_rounds > 0):
+                        raise ValueError(
+                            f"Row synthesis depth_markers disagrees with trace: {root_id}"
                         )
         mate_distance = None
         mate_index = final_index + 3
@@ -909,10 +989,15 @@ def validate_release(directory, roots=None, workers=8):
     metadata = validate_release_identity(release)
     teacher = metadata["teacher"]
     recipe = parse_recipe(metadata["recipe"])
-    styles = (
-        FAITHFUL_STYLES
+    traversal_modes = (
+        FAITHFUL_MODES
         if release["grammar_version"] == 2
-        else parse_styles(metadata["synthesis"]["styles"])
+        else parse_traversal_modes(metadata["synthesis"]["traversal"]["modes"])
+    )
+    focused_rounds_max = (
+        3
+        if release["grammar_version"] == 2
+        else metadata["synthesis"]["traversal"]["focused_rounds"][1]
     )
     seed = metadata["root_selection"]["seed"]
     presentations = tuple(name for name, _ in recipe.presentations)
@@ -933,7 +1018,8 @@ def validate_release(directory, roots=None, workers=8):
     context = (
         presentations,
         recipe,
-        styles,
+        traversal_modes,
+        focused_rounds_max,
         seed,
         expected,
     )

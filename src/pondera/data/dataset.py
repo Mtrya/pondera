@@ -11,13 +11,12 @@ import pyarrow.parquet as pq
 
 from pondera.chess.vocabulary import CHESS_VOCAB_SIZE
 
-DATA_FORMAT_VERSION = 13
-READABLE_DATA_FORMATS = (12, DATA_FORMAT_VERSION)
+DATA_FORMAT_VERSION = 14
+READABLE_DATA_FORMATS = (12, 13, DATA_FORMAT_VERSION)
 TRACE_ARRAYS = ("trace_atom_ids", "trace_atom_count")
 HF_SCHEMA = pa.schema(
     [
         ("fen", pa.string()),
-        ("presentation", pa.string()),
         ("repetition", pa.int16()),
         ("turn", pa.string()),
         ("teacher_depth", pa.int16()),
@@ -26,6 +25,7 @@ HF_SCHEMA = pa.schema(
         ("final_move", pa.string()),
         ("final_value", pa.float32()),
         ("mate_distance", pa.int16()),
+        ("synthesis", pa.string()),
         ("source", pa.string()),
     ]
 )
@@ -108,6 +108,18 @@ def parquet_sources(directory, manifest=None):
         )
 
 
+def row_presentation(row):
+    """Return a row's presentation from either synthesis JSON or legacy column."""
+    if "presentation" in row and row["presentation"] is not None:
+        return row["presentation"]
+    synthesis = row.get("synthesis")
+    if isinstance(synthesis, str):
+        synthesis = json.loads(synthesis)
+    if isinstance(synthesis, dict):
+        return synthesis.get("presentation")
+    return None
+
+
 def write_trace_rows(directory, rows):
     """Store unpadded rows with shared fields and local machine arrays."""
     directory = Path(directory)
@@ -115,6 +127,9 @@ def write_trace_rows(directory, rows):
     records = [
         {
             **row,
+            "synthesis": json.dumps(row["synthesis"], sort_keys=True)
+            if isinstance(row.get("synthesis"), dict)
+            else row.get("synthesis"),
             "source": json.dumps(row["source"], sort_keys=True)
             if row.get("source") is not None
             else None,
@@ -128,17 +143,25 @@ def write_trace_rows(directory, rows):
         compression="zstd",
         compression_level=3,
         row_group_size=1024,
-        use_dictionary=["presentation", "turn", "split", "final_move"],
+        use_dictionary=["turn", "split", "final_move"],
     )
 
 
 def read_root_rows(directory):
-    rows = pq.read_table(
-        Path(directory) / "data.parquet", columns=ROOT_COLUMNS, use_threads=False
-    ).to_pylist()
+    path = Path(directory) / "data.parquet"
+    schema = pq.read_schema(path)
+    columns = [name for name in ROOT_COLUMNS if schema.get_field_index(name) >= 0]
+    if (
+        schema.get_field_index("synthesis") < 0
+        and schema.get_field_index("presentation") >= 0
+    ):
+        columns.append("presentation")
+    rows = pq.read_table(path, columns=columns, use_threads=False).to_pylist()
     for row in rows:
-        if row["source"] is not None:
+        if row.get("source") is not None:
             row["source"] = json.loads(row["source"])
+        if isinstance(row.get("synthesis"), str):
+            row["synthesis"] = json.loads(row["synthesis"])
     return rows
 
 
@@ -177,6 +200,15 @@ def load_trace_arrays(directory):
     return _arrays_from_table(table)
 
 
+def presentation_column(schema):
+    """Return the column carrying presentation info in v14 or legacy shards."""
+    if schema.get_field_index("synthesis") >= 0:
+        return "synthesis"
+    if schema.get_field_index("presentation") >= 0:
+        return "presentation"
+    raise ValueError("Curated shard lacks both synthesis and presentation columns")
+
+
 def open_trace_shard(path, expected_rows, columns):
     file = pq.ParquetFile(path)
     if expected_rows is not None and file.metadata.num_rows != expected_rows:
@@ -184,7 +216,10 @@ def open_trace_shard(path, expected_rows, columns):
     schema = file.schema_arrow
     for name in (*TRACE_ARRAYS, *columns):
         index = schema.get_field_index(name)
-        if index < 0 or schema.field(index).type != TRACE_SCHEMA.field(name).type:
+        expected_type = (
+            pa.string() if name == "presentation" else TRACE_SCHEMA.field(name).type
+        )
+        if index < 0 or schema.field(index).type != expected_type:
             raise ValueError(f"Curated shard needs a valid {name} column: {path}")
     return file
 

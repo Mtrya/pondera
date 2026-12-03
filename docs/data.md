@@ -37,7 +37,7 @@ After deduplication, select 2,000 validation roots for training telemetry by see
 
 The offline teacher is an external instrumented Stockfish 17.1 build. The shared data recipe supplies the seed, joint search width and depth distribution, presentation mix, and search and synthesis settings. Each root ID determines one width and depth pair and an independent presentation draw. The draw is stable across worker counts and shard ranges. Width `full` resolves to the root's legal move count. For a fixed width, the effective width is the smaller of the configured width and the legal move count. [Data recipe](../configs/data.toml) · [Stockfish producer procedure](../.agents/skills/stockfish-trace/SKILL.md)
 
-Each worker keeps a single-threaded engine process and resets search state with `ucinewgame` before the next root. It sends the root FEN and a fixed depth, then consumes the completed JSONL sidecar. Synthesis writes one selected presentation per successful root using a deterministic per-root traversal style (`full_id`, `sparse_id`, `deepest_dfs`, or `focused`) with optional sibling exact reordering and refutation pruning. The `zero` presentation carries only the final answer, `full` includes the complete synthesized trace, and `random` cuts the reasoning at a uniformly sampled interior operation boundary after the first move. Each presentation ends with `FINAL`, the chosen move or draw claim, its value and any mate distance, the principal variation when present, and the end marker.
+Each worker keeps a single-threaded engine process and resets search state with `ucinewgame` before the next root. It sends the root FEN and a fixed depth, then consumes the completed JSONL sidecar. Synthesis writes one selected presentation per successful root controlled by four structured `[synthesis]` sub-tables (`traversal`, `reorder`, `refuted`, `board`). The `zero` presentation carries only the final answer, `full` includes the complete synthesized trace, and `random` cuts the reasoning at a uniformly sampled interior operation boundary after the first move. Each presentation ends with `FINAL`, the chosen move or draw claim, its value and any mate distance, the principal variation when present, and the end marker.
 
 Synthesis writes two representations of the same trace in each release row.
 
@@ -52,11 +52,11 @@ The exporter projects each accepted row into the eleven-column shared schema. It
 
 | Arrow type | Fields |
 | --- | --- |
-| String | `fen`, `presentation`, `turn`, `trace_text`, `final_move`, `source` |
+| String | `fen`, `turn`, `trace_text`, `final_move`, `synthesis`, `source` |
 | Int16 | `repetition`, `teacher_depth`, `teacher_width`, `mate_distance` |
 | Float32 | `final_value` |
 
-`final_value` is `(W − L) / 1000`, using the win and loss counts from the deepest teacher result. A mate result supplies a signed `mate_distance` and a null `final_value`.
+`synthesis` is a JSON object recording the row's `presentation` (`zero`, `full`, or `random`) and, for nonzero rows, the realized `traversal`, `reorder`, `refuted`, and `board` synthesis metadata. `final_value` is `(W − L) / 1000`, using the win and loss counts from the deepest teacher result. A mate result supplies a signed `mate_distance` and a null `final_value`.
 
 ## 4. Fit the merge dictionary
 

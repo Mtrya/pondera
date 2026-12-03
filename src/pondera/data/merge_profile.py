@@ -12,6 +12,7 @@ from itertools import islice
 from pathlib import Path
 
 import numpy as np
+import pyarrow.parquet as pq
 
 from pondera.chess.merge import (
     count_candidates,
@@ -27,7 +28,9 @@ from pondera.data.dataset import (
     iter_atom_batches,
     open_trace_shard,
     parquet_sources,
+    presentation_column,
     read_release,
+    row_presentation,
 )
 from pondera.data.trace import READABLE_GRAMMAR_VERSIONS
 from pondera.data.trace_encoding import (
@@ -66,11 +69,12 @@ def peak_rss_bytes():
 
 def _load_shard(task):
     path, expected, release_name, split, limit = task
+    pres_col = presentation_column(pq.read_schema(path))
     columns = [
         "fen",
         "root_id",
         "split",
-        "presentation",
+        pres_col,
         "teacher_width",
         "teacher_depth",
     ]
@@ -89,7 +93,7 @@ def _load_shard(task):
                     row["root_id"],
                     " ".join(row["fen"].split()[:4]),
                     label,
-                    row["presentation"],
+                    row_presentation(row),
                     row["teacher_width"],
                     row["teacher_depth"],
                     atom_ids[index],

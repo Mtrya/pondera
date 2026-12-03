@@ -1741,12 +1741,12 @@ def load_sidecar(path, teacher_width=None):
 PRESENTATIONS = ("zero", "full", "random")
 
 
-def sample_style(styles, seed, root_id):
-    """Deterministically select a synthesis traversal style for one root."""
+def sample_traversal_mode(modes, seed, root_id):
+    """Deterministically select a synthesis traversal mode for one root."""
     roll = random.Random(f"{seed}:{root_id}:style").random()
     cumulative = 0.0
-    fallback = styles[0][0]
-    for key, probability in styles:
+    fallback = modes[0][0]
+    for key, probability in modes:
         if probability > 0.0:
             fallback = key
         cumulative += probability
@@ -1794,6 +1794,7 @@ class PresentationRow:
     final_move: str
     mate_distance: int | None
     trace_text: str
+    synthesis: dict
 
 
 @dataclass(frozen=True)
@@ -1995,52 +1996,70 @@ class _Synthesis:
         root_id = root["root_id"]
         self.tracker = PathTracker(sidecar.fen, int(root["repetition"]))
         self.writer = _TraceBuffer(self.tracker)
-        self.style = sample_style(config.synthesis.styles, self.seed, root_id)
+        self.requested_mode = sample_traversal_mode(
+            config.synthesis.traversal.modes, self.seed, root_id
+        )
+        self.realized_mode = self.requested_mode
+        self.selected_rounds = ()
+        self.depth_markers = False
+        self.root_exact_moves = set()
+        self.eligible_reorder_nodes = 0
+        self.reordered_nodes = 0
+        self.refuted_kept = 0
+        self.refuted_dropped = 0
+        self.board_count = 0
         self.layout_rng = random.Random(f"{self.seed}:{root_id}:layout")
         self.order_rng = random.Random(f"{self.seed}:{root_id}:order")
         self.prune_rng = random.Random(f"{self.seed}:{root_id}:prune")
         self.board_rng = random.Random(f"{self.seed}:{root_id}:board")
+        self.board_omitted = self.board_rng.random() < config.synthesis.board.omit_all
         self.refuted_keep_rate = self._sample_refuted_keep_rate()
 
     def _sample_refuted_keep_rate(self):
+        cfg = self.config.synthesis.refuted
         roll = self.prune_rng.random()
-        if roll < self.config.synthesis.refuted_drop_all_p:
+        if roll < cfg.drop_all:
             return 0.0
-        if (
-            roll
-            < self.config.synthesis.refuted_drop_all_p
-            + self.config.synthesis.refuted_keep_all_p
-        ):
+        if roll < cfg.drop_all + cfg.keep_all:
             return 1.0
-        return self.prune_rng.uniform(
-            self.config.synthesis.refuted_min_keep,
-            self.config.synthesis.refuted_max_keep,
-        )
+        low, high = cfg.partial_keep_range
+        return self.prune_rng.uniform(low, high)
 
     def _keep_refuted(self):
         rate = self.refuted_keep_rate
         if rate <= 0.0:
-            return False
-        if rate >= 1.0:
-            return True
-        return self.prune_rng.random() < rate
+            keep = False
+        elif rate >= 1.0:
+            keep = True
+        else:
+            keep = self.prune_rng.random() < rate
+        if keep:
+            self.refuted_kept += 1
+        else:
+            self.refuted_dropped += 1
+        return keep
 
-    def _maybe_reorder(self, items):
+    def _maybe_reorder(self, items, *, force=False):
         copied = list(items)
-        if (
-            len(copied) >= 2
-            and self.order_rng.random() < self.config.synthesis.sibling_reorder_p
-        ):
+        if len(copied) < 2:
+            return copied
+        self.eligible_reorder_nodes += 1
+        if force or self.order_rng.random() < self.config.synthesis.reorder.probability:
             self.order_rng.shuffle(copied)
+            self.reordered_nodes += 1
         return copied
+
+    def _emit_board(self):
+        self.writer.board()
+        self.board_count += 1
 
     def _write_move(self, move, spine=True):
         san = self.tracker.push_legal(move)
         self.writer.move(move, san)
-        if not spine:
+        if not spine or self.board_omitted:
             return False
-        if self.board_rng.random() < self.config.synthesis.board_descent_hazard:
-            self.writer.board()
+        if self.board_rng.random() < self.config.synthesis.board.descent_hazard:
+            self._emit_board()
             return True
         return False
 
@@ -2052,6 +2071,7 @@ class _Synthesis:
     def _record_root_candidate(self, candidate):
         if candidate.parent == ():
             self.root_scores[candidate.move] = -candidate.exact["raw"]
+            self.root_exact_moves.add(candidate.move)
 
     def _write_exact_child(self, round_number, attempt, candidate, groups):
         depth = candidate.exact["depth"]
@@ -2097,10 +2117,11 @@ class _Synthesis:
             if frontier.get("wdl") != candidate.exact.get("wdl"):
                 raise SynthesisError("frontier wdl differs from its candidate")
             if (
-                not board_written
-                and self.board_rng.random() < self.config.synthesis.board_frontier_p
+                not self.board_omitted
+                and not board_written
+                and self.board_rng.random() < self.config.synthesis.board.frontier_p
             ):
-                self.writer.board()
+                self._emit_board()
             token = _thought_token(
                 frontier["raw"],
                 frontier.get("wdl"),
@@ -2144,23 +2165,23 @@ class _Synthesis:
                 exact_seen += 1
             elif candidate.refuted is not None and exact_seen >= needed:
                 valid_refuteds.append(candidate)
-        if (
-            len(exacts) >= 2
-            and self.order_rng.random() < self.config.synthesis.sibling_reorder_p
-        ):
-            # When reordering exact siblings, emit all exact children before any
-            # kept refutations so every refutation still follows its reference.
-            self.order_rng.shuffle(exacts)
-            for candidate in exacts:
-                self._write_exact_child(round_number, attempt, candidate, groups)
-                self._exit_child(parent)
-            for candidate in valid_refuteds:
-                if not self._keep_refuted():
-                    continue
-                self._write_move(candidate.move, spine=False)
-                self.writer.refuted()
-                self._exit_child(parent)
-            return
+        if len(exacts) >= 2:
+            self.eligible_reorder_nodes += 1
+            if self.order_rng.random() < self.config.synthesis.reorder.probability:
+                # When reordering exact siblings, emit all exact children before any
+                # kept refutations so every refutation still follows its reference.
+                self.order_rng.shuffle(exacts)
+                self.reordered_nodes += 1
+                for candidate in exacts:
+                    self._write_exact_child(round_number, attempt, candidate, groups)
+                    self._exit_child(parent)
+                for candidate in valid_refuteds:
+                    if not self._keep_refuted():
+                        continue
+                    self._write_move(candidate.move, spine=False)
+                    self.writer.refuted()
+                    self._exit_child(parent)
+                return
         exact_written = 0
         for candidate in items:
             if candidate.exact is not None:
@@ -2271,8 +2292,17 @@ class _Synthesis:
             raise SynthesisError("a rank entry has no written exact root candidate")
         self._write_root_eval(round_end)
 
+    def _write_full_id(self):
+        rounds = [round_end["round"] for round_end in self.sidecar.round_ends]
+        self.realized_mode = "full_id"
+        self.selected_rounds = tuple(rounds)
+        self.depth_markers = True
+        for round_number in rounds:
+            self._write_full_round(round_number, emit_depth=True)
+
     def _write_sparse_id(self):
         depth = len(self.sidecar.round_ends)
+        low_extra, high_extra = self.config.synthesis.traversal.sparse_extra_rounds
         if depth == 1:
             rounds = [1]
         elif depth == 2:
@@ -2280,64 +2310,78 @@ class _Synthesis:
         elif depth == 3:
             rounds = [self.layout_rng.choice((1, 2)), 3]
         else:
-            count = self.layout_rng.randint(1, min(3, depth - 2))
+            cap = depth - 2
+            count = self.layout_rng.randint(min(low_extra, cap), min(high_extra, cap))
             rounds = sorted(self.layout_rng.sample(range(1, depth), count)) + [depth]
+        self.realized_mode = "sparse_id"
+        self.selected_rounds = tuple(rounds)
+        self.depth_markers = True
         for round_number in rounds:
             self._write_full_round(round_number, emit_depth=True)
 
-    def _write_deepest_dfs(self):
+    def _write_deepest_full(self):
+        depth = len(self.sidecar.round_ends)
+        self.realized_mode = "deepest_full"
+        self.selected_rounds = (depth,)
+        self.depth_markers = False
+        self._write_full_round(depth, emit_depth=False)
+
+    def _write_deepest_narrow(self):
         depth = len(self.sidecar.round_ends)
         round_end = self.sidecar.round_ends[depth - 1]
         exact_entries = self._round_exact_entries(depth)
-        # Never narrow to top-1 (prevents answer-first copying); narrow only
-        # when we can pick 2..4 distinct candidates strictly below full width.
-        if len(exact_entries) >= 3 and self.layout_rng.random() < 0.5:
-            count = self.layout_rng.randint(2, min(4, len(exact_entries) - 1))
-            by_move = {entry[1].move: entry for entry in exact_entries}
-            top_move = round_end["rank"][0]["move"]
-            if top_move not in by_move:
-                raise SynthesisError("a rank entry has no written exact root candidate")
-            ranked_others = [
-                entry["move"]
-                for entry in round_end["rank"][1:]
-                if entry["move"] in by_move and entry["move"] != top_move
-            ]
-            unranked_others = [
-                move
-                for move in by_move
-                if move != top_move and move not in ranked_others
-            ]
-            pool = ranked_others + unranked_others
-            chosen_moves = [top_move] + self.layout_rng.sample(pool, count - 1)
-            selected = [by_move[move] for move in chosen_moves]
-            # Always shuffle narrowed DFS candidates so rank[0] is not always first.
-            self.order_rng.shuffle(selected)
-            self.root_scores = {}
-            for attempt, candidate, groups in selected:
-                self._write_exact_child(depth, attempt, candidate, groups)
-                self.writer.reset()
-                self.tracker.reset()
-            self._write_root_eval(round_end)
+        low_k, high_k = self.config.synthesis.traversal.narrow_candidates
+        # Narrow only when strictly below full width and at least low_k (>= 2)
+        # candidates exist (prevents top-1 answer-first copying).
+        if len(exact_entries) <= low_k:
+            self._write_deepest_full()
             return
-        self._write_full_round(depth, emit_depth=False)
+        count = self.layout_rng.randint(low_k, min(high_k, len(exact_entries) - 1))
+        by_move = {entry[1].move: entry for entry in exact_entries}
+        top_move = round_end["rank"][0]["move"]
+        if top_move not in by_move:
+            raise SynthesisError("a rank entry has no written exact root candidate")
+        ranked_others = [
+            entry["move"]
+            for entry in round_end["rank"][1:]
+            if entry["move"] in by_move and entry["move"] != top_move
+        ]
+        unranked_others = [
+            move for move in by_move if move != top_move and move not in ranked_others
+        ]
+        pool = ranked_others + unranked_others
+        chosen_moves = [top_move] + self.layout_rng.sample(pool, count - 1)
+        selected = self._maybe_reorder(
+            [by_move[move] for move in chosen_moves], force=True
+        )
+        self.realized_mode = "deepest_narrow"
+        self.selected_rounds = (depth,)
+        self.depth_markers = False
+        self.root_scores = {}
+        for attempt, candidate, groups in selected:
+            self._write_exact_child(depth, attempt, candidate, groups)
+            self.writer.reset()
+            self.tracker.reset()
+        self._write_root_eval(round_end)
 
-    def _write_focused(self):
+    def _write_focused(self, mode):
         depth = len(self.sidecar.round_ends)
         if depth == 1:
-            self._write_deepest_dfs()
+            self._write_deepest_full()
             return
-        if depth == 2:
-            rounds = [1, 2]
-        else:
-            count = self.layout_rng.randint(1, 2)
-            rounds = sorted(self.layout_rng.sample(range(1, depth), count)) + [depth]
+        low_r, high_r = self.config.synthesis.traversal.focused_rounds
+        low_k, high_k = self.config.synthesis.traversal.focused_candidates
+        total_rounds = self.layout_rng.randint(min(low_r, depth), min(high_r, depth))
+        rounds = sorted(self.layout_rng.sample(range(1, depth), total_rounds - 1)) + [
+            depth
+        ]
         # Combine the earliest selected round's real leader with the deepest
         # round's top candidates so shallow-to-deep mind-changes stay visible.
         first_leader = self.sidecar.round_ends[rounds[0] - 1]["rank"][0]["move"]
         deep_end = self.sidecar.round_ends[depth - 1]
         deep_entries = self._round_exact_entries(depth)
         deep_moves = [entry[1].move for entry in deep_entries]
-        target_k = self.layout_rng.randint(2, 3)
+        target_k = self.layout_rng.randint(low_k, high_k)
         focus_order = []
         for move in (
             first_leader,
@@ -2358,10 +2402,12 @@ class _Synthesis:
             ]
             if entries:
                 active_rounds.append((round_number, entries))
+        self.realized_mode = mode
+        self.selected_rounds = tuple(round_number for round_number, _ in active_rounds)
+        self.depth_markers = mode == "focused_rounds"
         # Narrowed focused passes omit root REFUTED so every written claim stays
         # truthful even when the establishing MultiPV reference is not narrated.
-        if self.layout_rng.random() < 0.5:
-            # Round-structured focused deepening with explicit DEPTH boundaries.
+        if mode == "focused_rounds":
             for round_number, entries in active_rounds:
                 round_end = self.sidecar.round_ends[round_number - 1]
                 self.writer.depth()
@@ -2373,15 +2419,14 @@ class _Synthesis:
                 if round_end["rank"][0]["move"] in self.root_scores:
                     self._write_root_eval(round_end)
             return
-        # Direct marker-free focused deepening (interleaved or per-candidate).
         self.root_scores = {}
-        if self.layout_rng.random() < 0.5:
+        if mode == "focused_interleaved":
             for round_number, entries in active_rounds:
                 for attempt, candidate, groups in self._maybe_reorder(entries):
                     self._write_exact_child(round_number, attempt, candidate, groups)
                     self.writer.reset()
                     self.tracker.reset()
-        else:
+        elif mode == "focused_per_move":
             for move in self._maybe_reorder(focus_order):
                 for round_number, entries in active_rounds:
                     for attempt, candidate, groups in entries:
@@ -2392,9 +2437,40 @@ class _Synthesis:
                             self.writer.reset()
                             self.tracker.reset()
                             break
+        else:
+            raise AssertionError(mode)
         if deep_end["rank"][0]["move"] not in self.root_scores:
             raise SynthesisError("a rank entry has no written exact root candidate")
         self._write_root_eval(deep_end)
+
+    def _thought_metadata(self, presentation):
+        if presentation == "zero":
+            return {"presentation": "zero"}
+        traversal = {
+            "mode": self.realized_mode,
+            "rounds": list(self.selected_rounds),
+            "depth_markers": self.depth_markers,
+            "root_candidates": len(self.root_exact_moves),
+        }
+        if self.realized_mode != self.requested_mode:
+            traversal["requested"] = self.requested_mode
+        return {
+            "presentation": presentation,
+            "traversal": traversal,
+            "reorder": {
+                "reordered_nodes": self.reordered_nodes,
+                "eligible_nodes": self.eligible_reorder_nodes,
+            },
+            "refuted": {
+                "keep_rate": round(self.refuted_keep_rate, 4),
+                "kept": self.refuted_kept,
+                "dropped": self.refuted_dropped,
+            },
+            "board": {
+                "omitted": self.board_omitted,
+                "count": self.board_count,
+            },
+        }
 
     def synthesize(self):
         if self.root.get("presentation") != "zero":
@@ -2403,17 +2479,19 @@ class _Synthesis:
         return self._present()
 
     def _write_thought(self):
-        if self.style == "full_id":
-            for round_end in self.sidecar.round_ends:
-                self._write_full_round(round_end["round"], emit_depth=True)
-        elif self.style == "sparse_id":
+        mode = self.requested_mode
+        if mode == "full_id":
+            self._write_full_id()
+        elif mode == "sparse_id":
             self._write_sparse_id()
-        elif self.style == "deepest_dfs":
-            self._write_deepest_dfs()
-        elif self.style == "focused":
-            self._write_focused()
+        elif mode == "deepest_full":
+            self._write_deepest_full()
+        elif mode == "deepest_narrow":
+            self._write_deepest_narrow()
+        elif mode in {"focused_rounds", "focused_interleaved", "focused_per_move"}:
+            self._write_focused(mode)
         else:
-            raise AssertionError(self.style)
+            raise AssertionError(mode)
 
     def _write_final(self):
         top = self.sidecar.round_ends[-1]["rank"][0]
@@ -2475,6 +2553,7 @@ class _Synthesis:
             eligible_ends = [end for end in thought_ends if end < suffix_start]
         if not eligible_ends:
             eligible_ends = thought_ends
+        min_frac, max_frac = self.config.synthesis.random_cut_range
         presentations = (
             (self.root["presentation"],)
             if "presentation" in self.root
@@ -2491,16 +2570,14 @@ class _Synthesis:
                 low = max(
                     0,
                     min(
-                        math.ceil(self.config.synthesis.random_min_fraction * count)
-                        - 1,
+                        math.ceil(min_frac * count) - 1,
                         count - 1,
                     ),
                 )
                 high = max(
                     low,
                     min(
-                        math.floor(self.config.synthesis.random_max_fraction * count)
-                        - 1,
+                        math.floor(max_frac * count) - 1,
                         count - 1,
                     ),
                 )
@@ -2514,6 +2591,7 @@ class _Synthesis:
                 self.writer.initial_text
                 + "".join(self.writer.text_parts[: bisect_right(text_ends, cut)])
                 + suffix_text,
+                self._thought_metadata(presentation),
             )
         wdl = self.sidecar.round_ends[-1]["rank"][0].get("wdl")
         return SynthesizedRoot(

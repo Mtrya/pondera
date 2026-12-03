@@ -64,7 +64,7 @@ class _SplitParts:
                 HF_SCHEMA,
                 compression="zstd",
                 compression_level=3,
-                use_dictionary=["presentation", "turn", "final_move"],
+                use_dictionary=["turn", "final_move"],
             )
         self.writer.write_table(group, row_group_size=ROW_GROUP_ROWS)
         self.rows += group.num_rows
@@ -168,10 +168,27 @@ def export_hf(release, output, batch_size=1024, *, max_part_bytes=MAX_PART_BYTES
             for path, expected, _ in parquet_sources(release, manifest):
                 with pq.ParquetFile(path) as source:
                     schema = source.schema_arrow
+                    legacy_presentation = (
+                        schema.get_field_index("synthesis") < 0
+                        and schema.get_field_index("presentation") >= 0
+                    )
+                    required = (
+                        tuple(
+                            "presentation" if name == "synthesis" else name
+                            for name in HF_COLUMNS
+                        )
+                        if legacy_presentation
+                        else HF_COLUMNS
+                    )
                     if any(
                         schema.get_field_index(name) < 0
-                        or schema.field(name).type != TRACE_SCHEMA.field(name).type
-                        for name in (*HF_COLUMNS, "split")
+                        or schema.field(name).type
+                        != (
+                            pa.string()
+                            if name == "presentation"
+                            else TRACE_SCHEMA.field(name).type
+                        )
+                        for name in (*required, "split")
                     ):
                         raise ValueError(
                             f"Shard schema differs from the release contract: {path}"
@@ -182,11 +199,30 @@ def export_hf(release, output, batch_size=1024, *, max_part_bytes=MAX_PART_BYTES
                         )
                     for batch in source.iter_batches(
                         batch_size=batch_size,
-                        columns=[*HF_COLUMNS, "split"],
+                        columns=[*required, "split"],
                         use_threads=False,
                     ):
                         labels = batch["split"]
-                        projected = batch.select(HF_COLUMNS)
+                        if legacy_presentation:
+                            pres_values = batch["presentation"].to_pylist()
+                            synthesis_array = pa.array(
+                                [
+                                    json.dumps({"presentation": value}, sort_keys=True)
+                                    for value in pres_values
+                                ],
+                                type=pa.string(),
+                            )
+                            projected = pa.RecordBatch.from_arrays(
+                                [
+                                    synthesis_array
+                                    if name == "synthesis"
+                                    else batch[name]
+                                    for name in HF_COLUMNS
+                                ],
+                                schema=HF_SCHEMA,
+                            )
+                        else:
+                            projected = batch.select(HF_COLUMNS)
                         selected_rows = 0
                         for label, parts in splits.items():
                             selected = projected.filter(pc.equal(labels, label))

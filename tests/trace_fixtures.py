@@ -59,6 +59,7 @@ def engine_order_sidecar_lines(lines):
 
 
 def read_release_rows(directory):
+    from pondera.data.dataset import row_presentation
     from pondera.data.pipeline import load_manifest, verify_shard_files
     from pondera.data.trace import derive_trace_roles
 
@@ -70,7 +71,7 @@ def read_release_rows(directory):
         for index, row in enumerate(rows):
             length = int(arrays["trace_atom_count"][index])
             tokens = arrays["trace_atom_ids"][index][:length]
-            output[(row["root_id"], row["presentation"])] = {
+            output[(row["root_id"], row_presentation(row))] = {
                 "row": row,
                 "trace_tokens": tuple(int(value) for value in tokens),
                 "trace_roles": tuple(
