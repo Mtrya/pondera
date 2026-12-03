@@ -14,14 +14,14 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from pondera.data.dataset import (
+    DATA_FORMAT_VERSION,
     HF_COLUMNS,
     HF_SCHEMA,
-    READABLE_DATA_FORMATS,
     TRACE_SCHEMA,
     parquet_sources,
     read_release,
 )
-from pondera.data.trace import READABLE_GRAMMAR_VERSIONS
+from pondera.data.trace import TRACE_GRAMMAR_VERSION
 
 SPLIT_NAMES = {"train": "train", "val": "validation"}
 MAX_PART_BYTES = 256 * 1024**2
@@ -148,11 +148,11 @@ def export_hf(release, output, batch_size=1024, *, max_part_bytes=MAX_PART_BYTES
     manifest = read_release(release)
     if not manifest or not manifest.get("shards"):
         raise ValueError(f"Release has no completed shards: {release}")
-    if manifest.get("format_version") not in READABLE_DATA_FORMATS:
+    if manifest.get("format_version") != DATA_FORMAT_VERSION:
         raise ValueError(
             f"Unsupported release format_version: {manifest.get('format_version')}"
         )
-    if manifest.get("grammar_version") not in READABLE_GRAMMAR_VERSIONS:
+    if manifest.get("grammar_version") != TRACE_GRAMMAR_VERSION:
         raise ValueError(
             f"Unsupported release grammar_version: {manifest.get('grammar_version')}"
         )
@@ -168,27 +168,10 @@ def export_hf(release, output, batch_size=1024, *, max_part_bytes=MAX_PART_BYTES
             for path, expected, _ in parquet_sources(release, manifest):
                 with pq.ParquetFile(path) as source:
                     schema = source.schema_arrow
-                    legacy_presentation = (
-                        schema.get_field_index("synthesis") < 0
-                        and schema.get_field_index("presentation") >= 0
-                    )
-                    required = (
-                        tuple(
-                            "presentation" if name == "synthesis" else name
-                            for name in HF_COLUMNS
-                        )
-                        if legacy_presentation
-                        else HF_COLUMNS
-                    )
                     if any(
                         schema.get_field_index(name) < 0
-                        or schema.field(name).type
-                        != (
-                            pa.string()
-                            if name == "presentation"
-                            else TRACE_SCHEMA.field(name).type
-                        )
-                        for name in (*required, "split")
+                        or schema.field(name).type != TRACE_SCHEMA.field(name).type
+                        for name in (*HF_COLUMNS, "split")
                     ):
                         raise ValueError(
                             f"Shard schema differs from the release contract: {path}"
@@ -199,30 +182,11 @@ def export_hf(release, output, batch_size=1024, *, max_part_bytes=MAX_PART_BYTES
                         )
                     for batch in source.iter_batches(
                         batch_size=batch_size,
-                        columns=[*required, "split"],
+                        columns=[*HF_COLUMNS, "split"],
                         use_threads=False,
                     ):
                         labels = batch["split"]
-                        if legacy_presentation:
-                            pres_values = batch["presentation"].to_pylist()
-                            synthesis_array = pa.array(
-                                [
-                                    json.dumps({"presentation": value}, sort_keys=True)
-                                    for value in pres_values
-                                ],
-                                type=pa.string(),
-                            )
-                            projected = pa.RecordBatch.from_arrays(
-                                [
-                                    synthesis_array
-                                    if name == "synthesis"
-                                    else batch[name]
-                                    for name in HF_COLUMNS
-                                ],
-                                schema=HF_SCHEMA,
-                            )
-                        else:
-                            projected = batch.select(HF_COLUMNS)
+                        projected = batch.select(HF_COLUMNS)
                         selected_rows = 0
                         for label, parts in splits.items():
                             selected = projected.filter(pc.equal(labels, label))

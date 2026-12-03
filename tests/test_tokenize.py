@@ -16,7 +16,7 @@ import torch
 from test_release import CASES, build_run
 from tools.export_hf import export_hf
 
-from pondera.chess.codec import encode_board
+from pondera.chess.codec import encode_root_board
 from pondera.chess.merge import MergeDictionary, decode
 from pondera.chess.vocabulary import (
     BACK,
@@ -99,7 +99,7 @@ class TokenizeTests(unittest.TestCase):
                 decode(packed.document(index), self.dictionary),
                 np.concatenate(
                     [
-                        encode_board(expected["fen"], expected["repetition"]),
+                        encode_root_board(expected["fen"], expected["repetition"]),
                         expected["trace_atom_ids"],
                     ]
                 ),

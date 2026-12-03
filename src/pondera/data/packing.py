@@ -20,7 +20,7 @@ import numpy as np
 
 from pondera.data.dataset import load_manifest
 
-PACKED_FORMAT_VERSION = 3
+PACKED_FORMAT_VERSION = 4
 IGNORE_INDEX = -100
 SPLIT_CODES = {"train": 0, "val": 1}
 PRESENTATION_CODES = {"zero": 0, "full": 1, "random": 2}

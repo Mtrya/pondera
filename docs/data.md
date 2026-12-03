@@ -61,7 +61,7 @@ Resilience and publication follow a strict ledger contract ([progress.py](../src
 | Int16 | `repetition`, `teacher_depth`, `teacher_width`, `mate_distance` |
 | Float32 | `final_value` |
 
-Local shards also store four machine-only columns (`root_id`, `split`, `trace_atom_ids`, `trace_atom_count`) omitted from the Hugging Face projection. `DATA_FORMAT_VERSION` is 14 (`READABLE_DATA_FORMATS = (12, 13, 14)`), and `TRACE_GRAMMAR_VERSION` is 3 (`READABLE_GRAMMAR_VERSIONS = (2, 3)`), preserving read, validation, export, and encoding compatibility with completed earlier releases.
+Local shards also store four machine-only columns (`root_id`, `split`, `trace_atom_ids`, `trace_atom_count`) omitted from the Hugging Face projection. `DATA_FORMAT_VERSION` is 14, `TRACE_GRAMMAR_VERSION` is 3, and `PACKED_FORMAT_VERSION` is 4.
 
 ### 1.4 Fit the merge dictionary and encode (`encode`)
 
@@ -69,7 +69,7 @@ Local shards also store four machine-only columns (`root_id`, `split`, `trace_at
 
 Fitting and encoding share identical merge boundaries ([trace_encoding.py](../src/pondera/data/trace_encoding.py)): `BACK`, `RESET`, `BOARD`, `FINAL`, `REFUTED`, `DEPTH`, and `END` remain standalone, as does the root decision atom immediately following `FINAL`. Each remaining trace segment is encoded with minimum token count under the fitted dictionary.
 
-Encoding prepends the unmerged base board atoms derived from `(fen, repetition)` to each encoded trace, appends results to memory-mapped arrays in release order, saves a durable prefix checkpoint every 64 shards under `.packed.encoding/`, and publishes `packed/` atomically:
+Encoding prepends the unmerged canonical root-perspective board atoms derived from `(fen, repetition)` via `encode_root_board` to each encoded trace, appends results to memory-mapped arrays in release order, saves a durable prefix checkpoint every 64 shards under `.packed.encoding/`, and publishes `packed/` atomically:
 
 | File | Content |
 | --- | --- |
@@ -102,9 +102,9 @@ flowchart LR
 
 ### 2.1 Root framing, base atoms, and trace grammar (v3)
 
-**Perspective framing.** Every document is encoded from the root player's point of view. When Black is to move at the root, board squares and move coordinates are rank-reflected (`TOKEN_MIRROR` / `reflect_uci`) in `trace_atom_ids`, so the model always plays "up the board" as the root mover. `trace_text` and `final_move` always use absolute SAN and absolute UCI.
+**Perspective framing.** Every document is encoded in the root player's canonical frame, making a Black-to-move position and its exact White-to-move mirror token-for-token identical throughout the entire sequence. When Black is to move at the root, the root board prefix (`encode_root_board`), every interior `BOARD` snapshot (`mirror_board_tokens`), and every move coordinate (`reflect_uci`) are rank-mirrored with piece colors, castling rights (`KQ <-> kq`), en passant squares, and side-to-move (`w <-> b`) swapped, and board atoms are kept in canonical `a1..h8` and `K Q k q` order. Thus the model always plays "up the board" as the uppercase mover (`meta:side:w` at the root and even plies, `meta:side:b` at odd plies). `trace_text` and `final_move` always use absolute SAN and absolute UCI.
 
-**Board prefix.** Every training document begins with the root position encoded by `encode_board(fen, repetition)` ([vocabulary.py](../src/pondera/chess/vocabulary.py), [codec.py](../src/pondera/chess/codec.py)): up to 32 occupied `(square, piece)` atoms plus 8 metadata atoms (`side`, 4 castling rights, en passant square, halfmove clock capped at 100, and repetition count capped at 5). `trace_atom_ids` stores the trace starting immediately after this root board prefix.
+**Board prefix.** Every training document begins with the root position encoded by `encode_root_board(fen, repetition)` ([vocabulary.py](../src/pondera/chess/vocabulary.py), [codec.py](../src/pondera/chess/codec.py)): up to 32 occupied `(square, piece)` atoms in canonical `a1..h8` order plus 8 metadata atoms (`side`, four castling rights in `K Q k q` order, en passant square, halfmove clock capped at 100, and repetition count capped at 5). `trace_atom_ids` stores the trace starting immediately after this root board prefix.
 
 **Trace operations and grammar v3.** A single rule-checked state machine (`_TraceState` behind `TraceWriter` and `replay` in [trace.py](../src/pondera/data/trace.py)) defines valid token sequences:
 

@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 import torch
 
 from pondera.chess import _rules as rules
-from pondera.chess.codec import decode_value_token, encode_board
+from pondera.chess.codec import decode_value_token, encode_root_board
 from pondera.chess.merge import MergeDictionary, MergeDictionaryError, decode
 from pondera.chess.symmetry import reflect_uci
 from pondera.chess.vocabulary import (
@@ -201,7 +201,7 @@ class Predictor:
         if reasoning_tokens < 0:
             raise ValueError("Require nonnegative reasoning tokens")
         self.model.eval()
-        prefix = encode_board(fen, repetition).tolist()
+        prefix = encode_root_board(fen, repetition).tolist()
         tokens = []
         state = _DecodeState()
         _, _, stop = self._reason(prefix, tokens, reasoning_tokens, state)
@@ -222,7 +222,7 @@ class Predictor:
             raise ValueError(
                 "Require nonnegative reasoning and positive answer budgets"
             )
-        prefix = encode_board(fen, repetition).tolist()
+        prefix = encode_root_board(fen, repetition).tolist()
         tokens = []
         answer_count = 0
         self.model.eval()

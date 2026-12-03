@@ -12,7 +12,6 @@ import pyarrow.parquet as pq
 from pondera.chess.vocabulary import CHESS_VOCAB_SIZE
 
 DATA_FORMAT_VERSION = 14
-READABLE_DATA_FORMATS = (12, 13, DATA_FORMAT_VERSION)
 TRACE_ARRAYS = ("trace_atom_ids", "trace_atom_count")
 HF_SCHEMA = pa.schema(
     [
@@ -109,9 +108,7 @@ def parquet_sources(directory, manifest=None):
 
 
 def row_presentation(row):
-    """Return a row's presentation from either synthesis JSON or legacy column."""
-    if "presentation" in row and row["presentation"] is not None:
-        return row["presentation"]
+    """Return a row's presentation from its synthesis metadata."""
     synthesis = row.get("synthesis")
     if isinstance(synthesis, str):
         synthesis = json.loads(synthesis)
@@ -149,14 +146,7 @@ def write_trace_rows(directory, rows):
 
 def read_root_rows(directory):
     path = Path(directory) / "data.parquet"
-    schema = pq.read_schema(path)
-    columns = [name for name in ROOT_COLUMNS if schema.get_field_index(name) >= 0]
-    if (
-        schema.get_field_index("synthesis") < 0
-        and schema.get_field_index("presentation") >= 0
-    ):
-        columns.append("presentation")
-    rows = pq.read_table(path, columns=columns, use_threads=False).to_pylist()
+    rows = pq.read_table(path, columns=ROOT_COLUMNS, use_threads=False).to_pylist()
     for row in rows:
         if row.get("source") is not None:
             row["source"] = json.loads(row["source"])
@@ -200,15 +190,6 @@ def load_trace_arrays(directory):
     return _arrays_from_table(table)
 
 
-def presentation_column(schema):
-    """Return the column carrying presentation info in v14 or legacy shards."""
-    if schema.get_field_index("synthesis") >= 0:
-        return "synthesis"
-    if schema.get_field_index("presentation") >= 0:
-        return "presentation"
-    raise ValueError("Curated shard lacks both synthesis and presentation columns")
-
-
 def open_trace_shard(path, expected_rows, columns):
     file = pq.ParquetFile(path)
     if expected_rows is not None and file.metadata.num_rows != expected_rows:
@@ -216,10 +197,7 @@ def open_trace_shard(path, expected_rows, columns):
     schema = file.schema_arrow
     for name in (*TRACE_ARRAYS, *columns):
         index = schema.get_field_index(name)
-        expected_type = (
-            pa.string() if name == "presentation" else TRACE_SCHEMA.field(name).type
-        )
-        if index < 0 or schema.field(index).type != expected_type:
+        if index < 0 or schema.field(index).type != TRACE_SCHEMA.field(name).type:
             raise ValueError(f"Curated shard needs a valid {name} column: {path}")
     return file
 

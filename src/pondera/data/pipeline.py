@@ -44,14 +44,12 @@ from pondera.chess.vocabulary import (
     VALUE,
 )
 from pondera.data.config import (
-    FAITHFUL_MODES,
     PRESENTATION_NAMES,
     parse_recipe,
     parse_traversal_modes,
 )
 from pondera.data.dataset import (
     DATA_FORMAT_VERSION,
-    READABLE_DATA_FORMATS,
     load_manifest,
     load_trace_arrays,
     read_release,
@@ -65,7 +63,6 @@ from pondera.data.progress import ReleaseProgress
 from pondera.data.roots.pool import RootPool, pool_path, read_roots
 from pondera.data.trace import (
     CLAIM_DRAW_UCI,
-    READABLE_GRAMMAR_VERSIONS,
     SIDECAR_SCHEMA,
     SIDECAR_SCHEMA_WIDE,
     TRACE_GRAMMAR_VERSION,
@@ -504,22 +501,10 @@ def _release_metadata(identity):
 
 FINAL_SUFFIX_OPS = frozenset({"final", "final_evaluate", "final_pv", "end"})
 SEARCH_FIELDS = frozenset({"hash_mb", "timeout_seconds", "syzygy_probe_limit"})
-BOARD_FIELDS_LEGACY = frozenset({"board_descent_hazard", "board_frontier_p"})
 BOARD_FIELDS = frozenset({"omit_all", "descent_hazard", "frontier_p"})
-PRESENTATION_FIELDS_LEGACY = frozenset(
-    {
-        "zero",
-        "full",
-        "random",
-        "last_root",
-        "random_min_fraction",
-        "random_max_fraction",
-    }
-)
 PRESENTATION_FIELDS = frozenset(
     {"zero", "full", "random", "last_root", "random_cut_range"}
 )
-SYNTHESIS_FIELDS_V2 = frozenset({"confirmatory_repetition", "claim_draw"})
 SYNTHESIS_FIELDS = frozenset({"claim_draw", "traversal", "reorder", "refuted", "board"})
 TRAVERSAL_FIELDS = frozenset(
     {
@@ -607,19 +592,13 @@ def _release_identity_contract(release, root_count):
         raise ValueError("Release tablebase probe limit is invalid")
 
     board = metadata["board"]
-    if not isinstance(board, dict) or set(board) not in (
-        BOARD_FIELDS,
-        BOARD_FIELDS_LEGACY,
-    ):
+    if not isinstance(board, dict) or set(board) != BOARD_FIELDS:
         raise ValueError("Release BOARD identity is incomplete")
     if not all(_is_probability(value) for value in board.values()):
         raise ValueError("Release BOARD probabilities are invalid")
 
     presentation = metadata["presentation"]
-    if not isinstance(presentation, dict) or set(presentation) not in (
-        PRESENTATION_FIELDS,
-        PRESENTATION_FIELDS_LEGACY,
-    ):
+    if not isinstance(presentation, dict) or set(presentation) != PRESENTATION_FIELDS:
         raise ValueError("Release presentation identity is incomplete")
     fractions = [presentation[name] for name in ("zero", "full", "random", "last_root")]
     if not all(_is_probability(value) for value in fractions):
@@ -631,43 +610,25 @@ def _release_identity_contract(release, root_count):
         for name in PRESENTATION_NAMES
     ):
         raise ValueError("Release presentation fractions differ from the recipe")
-    if "random_cut_range" in presentation:
-        if not _is_probability_range(presentation["random_cut_range"], strict=True):
-            raise ValueError("Release random cut interval is invalid")
-    elif not (
-        _is_probability(presentation["random_min_fraction"])
-        and _is_probability(presentation["random_max_fraction"])
-        and presentation["random_min_fraction"] < presentation["random_max_fraction"]
-    ):
+    if not _is_probability_range(presentation["random_cut_range"], strict=True):
         raise ValueError("Release random cut interval is invalid")
 
     synthesis = metadata["synthesis"]
-    grammar_version = release.get("grammar_version", TRACE_GRAMMAR_VERSION)
+    if not isinstance(synthesis, dict) or set(synthesis) != SYNTHESIS_FIELDS:
+        raise ValueError("Release synthesis identity is incomplete")
+    if not isinstance(synthesis["claim_draw"], bool):
+        raise ValueError("Release draw claim setting is invalid")
+    traversal = synthesis["traversal"]
+    if not isinstance(traversal, dict) or set(traversal) != TRAVERSAL_FIELDS:
+        raise ValueError("Release synthesis traversal identity is incomplete")
+    parse_traversal_modes(traversal["modes"])
     if (
-        grammar_version == 2
-        and isinstance(synthesis, dict)
-        and set(synthesis) == SYNTHESIS_FIELDS_V2
+        not _is_int_range(traversal["sparse_extra_rounds"], 1)
+        or not _is_int_range(traversal["narrow_candidates"], 2)
+        or not _is_int_range(traversal["focused_candidates"], 2)
+        or not _is_int_range(traversal["focused_rounds"], 2)
     ):
-        if synthesis["confirmatory_repetition"] != "faithful":
-            raise ValueError("Release confirmatory repetitions are not faithful")
-        if not isinstance(synthesis["claim_draw"], bool):
-            raise ValueError("Release draw claim setting is invalid")
-    else:
-        if not isinstance(synthesis, dict) or set(synthesis) != SYNTHESIS_FIELDS:
-            raise ValueError("Release synthesis identity is incomplete")
-        if not isinstance(synthesis["claim_draw"], bool):
-            raise ValueError("Release draw claim setting is invalid")
-        traversal = synthesis["traversal"]
-        if not isinstance(traversal, dict) or set(traversal) != TRAVERSAL_FIELDS:
-            raise ValueError("Release synthesis traversal identity is incomplete")
-        parse_traversal_modes(traversal["modes"])
-        if (
-            not _is_int_range(traversal["sparse_extra_rounds"], 1)
-            or not _is_int_range(traversal["narrow_candidates"], 2)
-            or not _is_int_range(traversal["focused_candidates"], 2)
-            or not _is_int_range(traversal["focused_rounds"], 2)
-        ):
-            raise ValueError("Release synthesis traversal ranges are invalid")
+        raise ValueError("Release synthesis traversal ranges are invalid")
         reorder = synthesis["reorder"]
         if (
             not isinstance(reorder, dict)
@@ -993,9 +954,9 @@ def validate_release(directory, roots=None, workers=8):
         ):
             raise ValueError("Release dropped entries are invalid")
         dropped_ids.add(entry["root_id"])
-    if release.get("format_version") not in READABLE_DATA_FORMATS:
+    if release.get("format_version") != DATA_FORMAT_VERSION:
         raise ValueError("Release format version is unsupported")
-    if release.get("grammar_version") not in READABLE_GRAMMAR_VERSIONS:
+    if release.get("grammar_version") != TRACE_GRAMMAR_VERSION:
         raise ValueError("Release metadata grammar_version is unsupported")
     if release.get("tokenizer_version") != CHESS_TOKENIZER_VERSION:
         raise ValueError("Release metadata tokenizer_version is unsupported")
@@ -1003,16 +964,8 @@ def validate_release(directory, roots=None, workers=8):
     metadata = validate_release_identity(release)
     teacher = metadata["teacher"]
     recipe = parse_recipe(metadata["recipe"])
-    traversal_modes = (
-        FAITHFUL_MODES
-        if release["grammar_version"] == 2
-        else parse_traversal_modes(metadata["synthesis"]["traversal"]["modes"])
-    )
-    focused_rounds_max = (
-        3
-        if release["grammar_version"] == 2
-        else metadata["synthesis"]["traversal"]["focused_rounds"][1]
-    )
+    traversal_modes = parse_traversal_modes(metadata["synthesis"]["traversal"]["modes"])
+    focused_rounds_max = metadata["synthesis"]["traversal"]["focused_rounds"][1]
     seed = metadata["root_selection"]["seed"]
     presentations = tuple(name for name, _ in recipe.presentations)
     expected = None

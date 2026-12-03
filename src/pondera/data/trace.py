@@ -25,7 +25,7 @@ from pondera.chess.codec import (
     mate_token,
     value_bin,
 )
-from pondera.chess.symmetry import TOKEN_MIRROR, reflect_uci
+from pondera.chess.symmetry import TOKEN_MIRROR, mirror_board_tokens, reflect_uci
 from pondera.chess.tracker import PathTracker
 from pondera.chess.vocabulary import (
     BACK,
@@ -49,7 +49,6 @@ from pondera.chess.vocabulary import (
 
 # The grammar version recorded in trace dataset manifests.
 TRACE_GRAMMAR_VERSION = 3
-READABLE_GRAMMAR_VERSIONS = (2, TRACE_GRAMMAR_VERSION)
 
 # Token roles support masked losses and per-segment diagnostics.
 ROLE_PAD = 0
@@ -635,7 +634,7 @@ class _TraceState:
     def _expected_board(self):
         observation = self.tracker.board_tokens()
         if self.mirrored:
-            observation = TOKEN_MIRROR[observation]
+            observation = mirror_board_tokens(observation)
         return [int(token) for token in observation]
 
     def _write_board(self, start, observation, emit):
@@ -1946,9 +1945,7 @@ class _TraceBuffer:
     def board(self):
         fen = self.tracker.fen()
         repetition = self.tracker.repetition()
-        observation = encode_board(fen, repetition)
-        if self.mirrored:
-            observation = TOKEN_MIRROR[observation]
+        observation = encode_board(fen, repetition, mirror=self.mirrored)
         self.tokens.append(BOARD)
         self.tokens.extend(observation)
         self._text(" BOARD " + self._board_text(fen, repetition))

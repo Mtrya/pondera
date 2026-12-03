@@ -15,9 +15,8 @@ from pathlib import Path
 from uuid import uuid4
 
 import numpy as np
-import pyarrow.parquet as pq
 
-from pondera.chess.codec import encode_board
+from pondera.chess.codec import encode_root_board
 from pondera.chess.merge import MergeDictionary
 from pondera.chess.vocabulary import CHESS_TOKENIZER_VERSION, CHESS_VOCAB_SIZE
 from pondera.data.dataset import (
@@ -25,13 +24,12 @@ from pondera.data.dataset import (
     load_manifest,
     open_trace_shard,
     parquet_sources,
-    presentation_column,
     read_release,
     row_presentation,
     write_manifest,
 )
 from pondera.data.packing import PACKED_FORMAT_VERSION, PRESENTATION_CODES, SPLIT_CODES
-from pondera.data.trace import READABLE_GRAMMAR_VERSIONS, TRACE_GRAMMAR_VERSION
+from pondera.data.trace import TRACE_GRAMMAR_VERSION
 from pondera.data.trace_encoding import (
     MERGE_BOUNDARIES,
     TraceEncoder,
@@ -149,8 +147,7 @@ def _fitted_dictionary(checkpoint, source, vocab_size, settings, options):
 
 
 def _encode_shard(encoder, path, expected_rows, batch_size, pending_path):
-    pres_col = presentation_column(pq.read_schema(path))
-    columns = ["fen", "repetition", pres_col, "split"]
+    columns = ["fen", "repetition", "synthesis", "split"]
     offsets, splits, presentations = [0], [], []
     base_atoms = trace_tokens = 0
     with (
@@ -163,7 +160,7 @@ def _encode_shard(encoder, path, expected_rows, batch_size, pending_path):
                 if label not in SPLIT_CODES:
                     raise ValueError(f"Unknown dataset split in {path}: {label}")
                 trace = encoder.encode(atoms)
-                board = encode_board(row["fen"], row["repetition"])
+                board = encode_root_board(row["fen"], row["repetition"])
                 stream.write(board.astype(np.uint16).tobytes())
                 stream.write(trace.astype(np.uint16).tobytes())
                 offsets.append(offsets[-1] + len(board) + len(trace))
@@ -263,8 +260,7 @@ def _encode_dataset(
     manifest = read_release(source)
     grammar_version = TRACE_GRAMMAR_VERSION
     if manifest:
-        grammar_version = manifest.get("grammar_version")
-        if grammar_version not in READABLE_GRAMMAR_VERSIONS:
+        if manifest.get("grammar_version") != TRACE_GRAMMAR_VERSION:
             raise ValueError(f"Unsupported grammar_version in {source}")
         if manifest.get("tokenizer_version") != CHESS_TOKENIZER_VERSION:
             raise ValueError(f"Unsupported tokenizer_version in {source}")

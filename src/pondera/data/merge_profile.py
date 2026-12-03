@@ -12,7 +12,6 @@ from itertools import islice
 from pathlib import Path
 
 import numpy as np
-import pyarrow.parquet as pq
 
 from pondera.chess.merge import (
     count_candidates,
@@ -28,11 +27,10 @@ from pondera.data.dataset import (
     iter_atom_batches,
     open_trace_shard,
     parquet_sources,
-    presentation_column,
     read_release,
     row_presentation,
 )
-from pondera.data.trace import READABLE_GRAMMAR_VERSIONS
+from pondera.data.trace import TRACE_GRAMMAR_VERSION
 from pondera.data.trace_encoding import (
     MERGE_BOUNDARIES,
     STANDALONE_ATOMS,
@@ -69,12 +67,11 @@ def peak_rss_bytes():
 
 def _load_shard(task):
     path, expected, release_name, split, limit = task
-    pres_col = presentation_column(pq.read_schema(path))
     columns = [
         "fen",
         "root_id",
         "split",
-        pres_col,
+        "synthesis",
         "teacher_width",
         "teacher_depth",
     ]
@@ -113,7 +110,7 @@ def load_rows(release, *, max_roots=None, workers=1, split=None):
     release = Path(release)
     manifest = read_release(release)
     if manifest:
-        if manifest.get("grammar_version") not in READABLE_GRAMMAR_VERSIONS:
+        if manifest.get("grammar_version") != TRACE_GRAMMAR_VERSION:
             raise ValueError(f"Unsupported grammar_version in {release}")
         if manifest.get("tokenizer_version") != CHESS_TOKENIZER_VERSION:
             raise ValueError(f"Unsupported tokenizer_version in {release}")

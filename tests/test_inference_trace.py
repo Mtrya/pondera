@@ -308,6 +308,25 @@ class GenerationTests(unittest.TestCase):
             pick_with_reasoning(predictor, board, "cpu", reasoning_tokens=1), "e2e4"
         )
 
+    def test_black_and_mirrored_white_roots_produce_identical_logits_and_tokens(self):
+        torch.manual_seed(640)
+        model = self.model()
+        predictor = Predictor(model, MergeDictionary(), {})
+        black_fen = "r3k2r/pp1n1ppp/2p5/3pP3/8/8/PPP2PPP/R3K2R b Kq - 1 10"
+        white_fen = "r3k2r/ppp2ppp/8/8/3Pp3/2P5/PP1N1PPP/R3K2R w Qk - 1 10"
+
+        black_logits = predictor.decision_logits(black_fen, 2, reasoning_tokens=3)
+        white_logits = predictor.decision_logits(white_fen, 2, reasoning_tokens=3)
+        torch.testing.assert_close(black_logits, white_logits, rtol=0.0, atol=0.0)
+
+        black_gen = predictor.generate(
+            black_fen, 2, reasoning_tokens=3, answer_tokens=6
+        )
+        white_gen = predictor.generate(
+            white_fen, 2, reasoning_tokens=3, answer_tokens=6
+        )
+        self.assertEqual(black_gen.tokens, white_gen.tokens)
+
 
 if __name__ == "__main__":
     unittest.main()

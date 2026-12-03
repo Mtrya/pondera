@@ -18,10 +18,7 @@ from pondera.chess import _rules as rules
 from pondera.chess.merge import MergeDictionary
 from pondera.chess.vocabulary import DEPTH, FINAL
 from pondera.data.config import (
-    FAITHFUL_MODES,
-    RefutedConfig,
     ReorderConfig,
-    TraversalConfig,
     load_config,
     parse_recipe,
 )
@@ -831,69 +828,26 @@ joint = [{width = 1, depth = 4, probability = 1.0}]
                     workers=1,
                 )
 
-    def test_legacy_grammar_v2_release_remains_readable_and_validatable(self):
+    def test_legacy_grammar_v2_release_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             config, roots, run, provider = build_run(directory, cases=("start_d4",))
-            faithful = replace(
-                config,
-                synthesis=replace(
-                    config.synthesis,
-                    traversal=TraversalConfig(modes=FAITHFUL_MODES),
-                    reorder=ReorderConfig(probability=0.0),
-                    refuted=RefutedConfig(drop_all=0.0, keep_all=1.0),
-                ),
-            )
             release_dir = run / "release"
             produce_shards(
-                roots, release_dir, faithful, sidecar_for_root=provider, workers=1
-            )
-            # Rewrite shard to legacy v13 schema (presentation column, no synthesis).
-            shard_path = release_dir / "shard-000000" / "data.parquet"
-            table = pq.read_table(shard_path)
-            legacy_rows = []
-            for row in table.to_pylist():
-                pres = json.loads(row.pop("synthesis"))["presentation"]
-                row["presentation"] = pres
-                legacy_rows.append(row)
-            legacy_schema = pa.schema(
-                [
-                    ("presentation", pa.string())
-                    if field.name == "synthesis"
-                    else field
-                    for field in table.schema
-                ]
-            )
-            pq.write_table(
-                pa.Table.from_pylist(legacy_rows, schema=legacy_schema), shard_path
+                roots, release_dir, config, sidecar_for_root=provider, workers=1
             )
             release_path = release_dir / "release.json"
             manifest = load_manifest(release_path)
             manifest["format_version"] = 13
             manifest["grammar_version"] = 2
-            manifest["board"] = {
-                "board_descent_hazard": 0.15,
-                "board_frontier_p": 0.5,
-            }
-            manifest["presentation"] = {
-                "zero": 0.1,
-                "full": 0.5,
-                "random": 0.4,
-                "last_root": 0.0,
-                "random_min_fraction": 0.05,
-                "random_max_fraction": 0.95,
-            }
-            manifest["synthesis"] = {
-                "confirmatory_repetition": "faithful",
-                "claim_draw": True,
-            }
             write_manifest(release_path, manifest)
-            self.assertTrue(validate_release(release_dir, workers=1)["ok"])
-            export_hf(release_dir, run / "hf")
-            packed = run / "packed"
-            encode_dataset(release_dir, packed, MergeDictionary(()), workers=1)
-            self.assertEqual(
-                load_manifest(packed / "packing.json")["grammar_version"], 2
-            )
+            with self.assertRaises(ValueError):
+                validate_release(release_dir, workers=1)
+            with self.assertRaises(ValueError):
+                export_hf(release_dir, run / "hf")
+            with self.assertRaises(ValueError):
+                encode_dataset(
+                    release_dir, run / "packed", MergeDictionary(()), workers=1
+                )
 
     def test_validation_rejects_depth_only_thought_without_root_move(self):
         with tempfile.TemporaryDirectory() as directory:

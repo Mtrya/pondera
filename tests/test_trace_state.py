@@ -844,7 +844,7 @@ class BoardObservationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             writer.board()
 
-    def test_board_response_mirrors_pieces_but_not_side_or_counters(self):
+    def test_board_response_mirrors_canonically_including_side_and_order(self):
         root = rules.Board()
         for move in ("e2e4", "e7e5", "g1f3"):
             root.push_uci(move)
@@ -870,17 +870,66 @@ class BoardObservationTests(unittest.TestCase):
         self.assertEqual(
             step.observed.split()[:5], true_board.fen(en_passant="fen").split()[:5]
         )
-        # The stored side atom names the true side, not the mirrored one.
         self.assertEqual(step.observed.split()[1], "w")
 
         stored = writer.tokens[step.start + 1 : step.end]
         directly, _ = decode_board(stored)
-        self.assertEqual(directly.split()[1], "w")
+        # In the root-mirrored frame, odd ply is the opponent's turn ("b").
+        self.assertEqual(directly.split()[1], "b")
         self.assertNotEqual(directly.split()[0], true_board.board_fen())
+        # Piece atoms stay in canonical a1..h8 order and castling stays K Q k q.
+        self.assertEqual(list(stored[:-8]), sorted(stored[:-8]))
+        self.assertEqual(list(stored[-7:-3]), sorted(stored[-7:-3]))
         absolute, _ = decode_board(np.asarray(TOKEN_MIRROR)[stored])
         self.assertEqual(
             absolute.split()[:5], true_board.fen(en_passant="fen").split()[:5]
         )
+
+    def test_black_root_trace_is_token_identical_to_exact_white_mirror(self):
+        black_fen = "r3k2r/pp1n1ppp/2p5/3pP3/8/8/PPP2PPP/R3K2R b Kq - 1 10"
+        white_fen = "r3k2r/ppp2ppp/8/8/3Pp3/2P5/PP1N1PPP/R3K2R w Qk - 1 10"
+
+        black = TraceWriter(black_fen, repetition=2)
+        black.depth()
+        black.move("e8c8")
+        black.board()
+        black.move("e1f1")
+        black.board()
+        black.evaluate(value=0.1)
+        black.back()
+        black.evaluate(value=0.1)
+        black.back()
+        black.move("d7c5")
+        black.refuted()
+        black.back()
+        black.evaluate(value=0.1)
+        black.final("e8c8")
+        black.final_evaluate(value=0.1)
+        black.final_pv("e1f1")
+        black.end()
+
+        white = TraceWriter(white_fen, repetition=2)
+        white.depth()
+        white.move("e1c1")
+        white.board()
+        white.move("e8f8")
+        white.board()
+        white.evaluate(value=0.1)
+        white.back()
+        white.evaluate(value=0.1)
+        white.back()
+        white.move("d2c4")
+        white.refuted()
+        white.back()
+        white.evaluate(value=0.1)
+        white.final("e1c1")
+        white.final_evaluate(value=0.1)
+        white.final_pv("e8f8")
+        white.end()
+
+        np.testing.assert_array_equal(black.tokens, white.tokens)
+        self.assertEqual(replay(black.tokens, black_fen, 2).final_move, "e8c8")
+        self.assertEqual(replay(white.tokens, white_fen, 2).final_move, "e1c1")
 
 
 class WriterBoundaryTests(unittest.TestCase):
