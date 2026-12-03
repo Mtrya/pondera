@@ -845,6 +845,32 @@ def _validate_shard_rows(
                     raise ValueError(
                         f"Nonzero row synthesis metadata is invalid: {root_id}"
                     )
+                if meta["board"]["count"] != sum(
+                    step.operation == "board" for step in thought_steps
+                ):
+                    raise ValueError(
+                        f"Row synthesis board count disagrees with trace: {root_id}"
+                    )
+                if meta["refuted"]["kept"] != sum(
+                    step.operation == "refuted" for step in thought_steps
+                ):
+                    raise ValueError(
+                        f"Row synthesis refuted count disagrees with trace: {root_id}"
+                    )
+                if meta["traversal"]["root_candidates"] != len(
+                    {
+                        step.path[0]
+                        for step in thought_steps
+                        if step.operation == "evaluate" and len(step.path) == 1
+                    }
+                ):
+                    raise ValueError(
+                        f"Row synthesis root_candidates disagrees with trace: {root_id}"
+                    )
+                if meta["traversal"]["depth_markers"] != (narrated_rounds > 0):
+                    raise ValueError(
+                        f"Row synthesis depth_markers disagrees with trace: {root_id}"
+                    )
             if presentation == "full":
                 last_thought = thought_steps[-1]
                 if last_thought.operation != "evaluate" or last_thought.path != ():
@@ -885,18 +911,6 @@ def _validate_shard_rows(
                     ):
                         raise ValueError(
                             f"Focused trace rounds are out of range: {root_id}"
-                        )
-                if "synthesis" in row:
-                    meta = row["synthesis"]
-                    if meta["board"]["count"] != sum(
-                        step.operation == "board" for step in thought_steps
-                    ):
-                        raise ValueError(
-                            f"Row synthesis board count disagrees with trace: {root_id}"
-                        )
-                    if meta["traversal"]["depth_markers"] != (narrated_rounds > 0):
-                        raise ValueError(
-                            f"Row synthesis depth_markers disagrees with trace: {root_id}"
                         )
         mate_distance = None
         mate_index = final_index + 3

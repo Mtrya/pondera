@@ -669,16 +669,44 @@ class DiversifiedSynthesisTests(unittest.TestCase):
                         thought_steps = [
                             step for step in full_prog.steps if step.start < full_final
                         ]
+                        rand_thought = [
+                            step for step in rand_prog.steps if step.start < rand_final
+                        ]
                         self.assertEqual(thought_steps[-1].operation, "evaluate")
                         self.assertEqual(thought_steps[-1].path, ())
-                        self.assertEqual(
-                            full.synthesis["board"]["count"],
-                            sum(step.operation == "board" for step in thought_steps),
-                        )
-                        self.assertEqual(
-                            full.synthesis["traversal"]["depth_markers"],
-                            DEPTH in full.tokens[:full_final],
-                        )
+                        for row_meta, steps_slice, token_prefix in (
+                            (full.synthesis, thought_steps, full.tokens[:full_final]),
+                            (rand.synthesis, rand_thought, rand.tokens[:rand_final]),
+                        ):
+                            self.assertEqual(
+                                row_meta["board"]["count"],
+                                sum(step.operation == "board" for step in steps_slice),
+                            )
+                            self.assertEqual(
+                                row_meta["refuted"]["kept"],
+                                sum(
+                                    step.operation == "refuted" for step in steps_slice
+                                ),
+                            )
+                            self.assertEqual(
+                                row_meta["traversal"]["root_candidates"],
+                                len(
+                                    {
+                                        step.path[0]
+                                        for step in steps_slice
+                                        if step.operation == "evaluate"
+                                        and len(step.path) == 1
+                                    }
+                                ),
+                            )
+                            self.assertEqual(
+                                row_meta["traversal"]["depth_markers"],
+                                DEPTH in token_prefix,
+                            )
+                            self.assertLessEqual(
+                                row_meta["reorder"]["reordered_nodes"],
+                                row_meta["reorder"]["eligible_nodes"],
+                            )
                         for step in thought_steps:
                             if step.operation == "evaluate" and step.path:
                                 self.assertIn(step.path, exact_paths)

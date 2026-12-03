@@ -2000,14 +2000,14 @@ class _Synthesis:
             config.synthesis.traversal.modes, self.seed, root_id
         )
         self.realized_mode = self.requested_mode
-        self.selected_rounds = ()
+        self.round_events = []
         self.depth_markers = False
-        self.root_exact_moves = set()
-        self.eligible_reorder_nodes = 0
-        self.reordered_nodes = 0
-        self.refuted_kept = 0
-        self.refuted_dropped = 0
-        self.board_count = 0
+        self.root_eval_events = []
+        self.eligible_reorder_events = []
+        self.reordered_events = []
+        self.refuted_kept_events = []
+        self.refuted_dropped_events = []
+        self.board_events = []
         self.layout_rng = random.Random(f"{self.seed}:{root_id}:layout")
         self.order_rng = random.Random(f"{self.seed}:{root_id}:order")
         self.prune_rng = random.Random(f"{self.seed}:{root_id}:prune")
@@ -2033,25 +2033,32 @@ class _Synthesis:
             keep = True
         else:
             keep = self.prune_rng.random() < rate
-        if keep:
-            self.refuted_kept += 1
-        else:
-            self.refuted_dropped += 1
+        if not keep:
+            self.refuted_dropped_events.append(len(self.writer.tokens))
         return keep
 
-    def _maybe_reorder(self, items, *, force=False):
+    def _emit_refuted(self):
+        self.writer.refuted()
+        self.refuted_kept_events.append(len(self.writer.tokens) - 1)
+
+    def _maybe_reorder(self, items, *, key=None, force=False):
         copied = list(items)
         if len(copied) < 2:
             return copied
-        self.eligible_reorder_nodes += 1
+        pos = len(self.writer.tokens)
+        self.eligible_reorder_events.append(pos)
         if force or self.order_rng.random() < self.config.synthesis.reorder.probability:
+            before = [key(item) for item in copied] if key else list(copied)
             self.order_rng.shuffle(copied)
-            self.reordered_nodes += 1
+            after = [key(item) for item in copied] if key else copied
+            if after != before:
+                self.reordered_events.append(pos)
         return copied
 
     def _emit_board(self):
+        pos = len(self.writer.tokens)
         self.writer.board()
-        self.board_count += 1
+        self.board_events.append(pos)
 
     def _write_move(self, move, spine=True):
         san = self.tracker.push_legal(move)
@@ -2071,7 +2078,8 @@ class _Synthesis:
     def _record_root_candidate(self, candidate):
         if candidate.parent == ():
             self.root_scores[candidate.move] = -candidate.exact["raw"]
-            self.root_exact_moves.add(candidate.move)
+            # Recorded right before _write_eval appends the evaluation token.
+            self.root_eval_events.append((len(self.writer.tokens), candidate.move))
 
     def _write_exact_child(self, round_number, attempt, candidate, groups):
         depth = candidate.exact["depth"]
@@ -2166,12 +2174,15 @@ class _Synthesis:
             elif candidate.refuted is not None and exact_seen >= needed:
                 valid_refuteds.append(candidate)
         if len(exacts) >= 2:
-            self.eligible_reorder_nodes += 1
+            pos = len(self.writer.tokens)
+            self.eligible_reorder_events.append(pos)
             if self.order_rng.random() < self.config.synthesis.reorder.probability:
                 # When reordering exact siblings, emit all exact children before any
                 # kept refutations so every refutation still follows its reference.
+                before = [candidate.move for candidate in exacts]
                 self.order_rng.shuffle(exacts)
-                self.reordered_nodes += 1
+                if [candidate.move for candidate in exacts] != before:
+                    self.reordered_events.append(pos)
                 for candidate in exacts:
                     self._write_exact_child(round_number, attempt, candidate, groups)
                     self._exit_child(parent)
@@ -2179,7 +2190,7 @@ class _Synthesis:
                     if not self._keep_refuted():
                         continue
                     self._write_move(candidate.move, spine=False)
-                    self.writer.refuted()
+                    self._emit_refuted()
                     self._exit_child(parent)
                 return
         exact_written = 0
@@ -2193,7 +2204,7 @@ class _Synthesis:
                 if exact_written < needed or not self._keep_refuted():
                     continue
                 self._write_move(candidate.move, spine=False)
-                self.writer.refuted()
+                self._emit_refuted()
                 self._exit_child(parent)
                 continue
 
@@ -2268,6 +2279,7 @@ class _Synthesis:
 
     def _write_full_round(self, round_number, *, emit_depth=True):
         round_end = self.sidecar.round_ends[round_number - 1]
+        self.round_events.append((len(self.writer.tokens), round_number))
         if emit_depth:
             self.writer.depth()
         self.root_scores = {}
@@ -2277,7 +2289,9 @@ class _Synthesis:
             self._write_children(round_number, attempt, (), groups.get((), []), groups)
         else:
             exact_entries, refuted_candidates = self._wide_round_entries(round_number)
-            for attempt, candidate, groups in self._maybe_reorder(exact_entries):
+            for attempt, candidate, groups in self._maybe_reorder(
+                exact_entries, key=lambda item: item[1].move
+            ):
                 self._write_exact_child(round_number, attempt, candidate, groups)
                 self.writer.reset()
                 self.tracker.reset()
@@ -2285,7 +2299,7 @@ class _Synthesis:
                 if not self._keep_refuted():
                     continue
                 self._write_move(candidate.move, spine=False)
-                self.writer.refuted()
+                self._emit_refuted()
                 self.writer.reset()
                 self.tracker.reset()
         if any(entry["move"] not in self.root_scores for entry in round_end["rank"]):
@@ -2295,7 +2309,6 @@ class _Synthesis:
     def _write_full_id(self):
         rounds = [round_end["round"] for round_end in self.sidecar.round_ends]
         self.realized_mode = "full_id"
-        self.selected_rounds = tuple(rounds)
         self.depth_markers = True
         for round_number in rounds:
             self._write_full_round(round_number, emit_depth=True)
@@ -2314,7 +2327,6 @@ class _Synthesis:
             count = self.layout_rng.randint(min(low_extra, cap), min(high_extra, cap))
             rounds = sorted(self.layout_rng.sample(range(1, depth), count)) + [depth]
         self.realized_mode = "sparse_id"
-        self.selected_rounds = tuple(rounds)
         self.depth_markers = True
         for round_number in rounds:
             self._write_full_round(round_number, emit_depth=True)
@@ -2322,7 +2334,6 @@ class _Synthesis:
     def _write_deepest_full(self):
         depth = len(self.sidecar.round_ends)
         self.realized_mode = "deepest_full"
-        self.selected_rounds = (depth,)
         self.depth_markers = False
         self._write_full_round(depth, emit_depth=False)
 
@@ -2352,10 +2363,12 @@ class _Synthesis:
         pool = ranked_others + unranked_others
         chosen_moves = [top_move] + self.layout_rng.sample(pool, count - 1)
         selected = self._maybe_reorder(
-            [by_move[move] for move in chosen_moves], force=True
+            [by_move[move] for move in chosen_moves],
+            key=lambda item: item[1].move,
+            force=True,
         )
         self.realized_mode = "deepest_narrow"
-        self.selected_rounds = (depth,)
+        self.round_events.append((len(self.writer.tokens), depth))
         self.depth_markers = False
         self.root_scores = {}
         for attempt, candidate, groups in selected:
@@ -2403,16 +2416,18 @@ class _Synthesis:
             if entries:
                 active_rounds.append((round_number, entries))
         self.realized_mode = mode
-        self.selected_rounds = tuple(round_number for round_number, _ in active_rounds)
         self.depth_markers = mode == "focused_rounds"
         # Narrowed focused passes omit root REFUTED so every written claim stays
         # truthful even when the establishing MultiPV reference is not narrated.
         if mode == "focused_rounds":
             for round_number, entries in active_rounds:
                 round_end = self.sidecar.round_ends[round_number - 1]
+                self.round_events.append((len(self.writer.tokens), round_number))
                 self.writer.depth()
                 self.root_scores = {}
-                for attempt, candidate, groups in self._maybe_reorder(entries):
+                for attempt, candidate, groups in self._maybe_reorder(
+                    entries, key=lambda item: item[1].move
+                ):
                     self._write_exact_child(round_number, attempt, candidate, groups)
                     self.writer.reset()
                     self.tracker.reset()
@@ -2422,7 +2437,10 @@ class _Synthesis:
         self.root_scores = {}
         if mode == "focused_interleaved":
             for round_number, entries in active_rounds:
-                for attempt, candidate, groups in self._maybe_reorder(entries):
+                self.round_events.append((len(self.writer.tokens), round_number))
+                for attempt, candidate, groups in self._maybe_reorder(
+                    entries, key=lambda item: item[1].move
+                ):
                     self._write_exact_child(round_number, attempt, candidate, groups)
                     self.writer.reset()
                     self.tracker.reset()
@@ -2431,6 +2449,9 @@ class _Synthesis:
                 for round_number, entries in active_rounds:
                     for attempt, candidate, groups in entries:
                         if candidate.move == move:
+                            self.round_events.append(
+                                (len(self.writer.tokens), round_number)
+                            )
                             self._write_exact_child(
                                 round_number, attempt, candidate, groups
                             )
@@ -2443,14 +2464,18 @@ class _Synthesis:
             raise SynthesisError("a rank entry has no written exact root candidate")
         self._write_root_eval(deep_end)
 
-    def _thought_metadata(self, presentation):
+    def _thought_metadata(self, presentation, cut):
         if presentation == "zero":
             return {"presentation": "zero"}
+        visible_rounds = sorted(
+            {round_number for pos, round_number in self.round_events if pos < cut}
+        )
+        visible_root_moves = {move for pos, move in self.root_eval_events if pos < cut}
         traversal = {
             "mode": self.realized_mode,
-            "rounds": list(self.selected_rounds),
+            "rounds": visible_rounds,
             "depth_markers": self.depth_markers,
-            "root_candidates": len(self.root_exact_moves),
+            "root_candidates": len(visible_root_moves),
         }
         if self.realized_mode != self.requested_mode:
             traversal["requested"] = self.requested_mode
@@ -2458,17 +2483,19 @@ class _Synthesis:
             "presentation": presentation,
             "traversal": traversal,
             "reorder": {
-                "reordered_nodes": self.reordered_nodes,
-                "eligible_nodes": self.eligible_reorder_nodes,
+                "reordered_nodes": sum(pos < cut for pos in self.reordered_events),
+                "eligible_nodes": sum(
+                    pos < cut for pos in self.eligible_reorder_events
+                ),
             },
             "refuted": {
                 "keep_rate": round(self.refuted_keep_rate, 4),
-                "kept": self.refuted_kept,
-                "dropped": self.refuted_dropped,
+                "kept": sum(pos < cut for pos in self.refuted_kept_events),
+                "dropped": sum(pos < cut for pos in self.refuted_dropped_events),
             },
             "board": {
                 "omitted": self.board_omitted,
-                "count": self.board_count,
+                "count": sum(pos < cut for pos in self.board_events),
             },
         }
 
@@ -2591,7 +2618,7 @@ class _Synthesis:
                 self.writer.initial_text
                 + "".join(self.writer.text_parts[: bisect_right(text_ends, cut)])
                 + suffix_text,
-                self._thought_metadata(presentation),
+                self._thought_metadata(presentation, cut),
             )
         wdl = self.sidecar.round_ends[-1]["rank"][0].get("wdl")
         return SynthesizedRoot(
