@@ -43,7 +43,12 @@ from pondera.chess.vocabulary import (
     PAD,
     VALUE,
 )
-from pondera.data.config import PRESENTATION_NAMES, parse_recipe
+from pondera.data.config import (
+    FAITHFUL_STYLES,
+    PRESENTATION_NAMES,
+    parse_recipe,
+    parse_styles,
+)
 from pondera.data.dataset import (
     DATA_FORMAT_VERSION,
     READABLE_DATA_FORMATS,
@@ -59,6 +64,7 @@ from pondera.data.progress import ReleaseProgress
 from pondera.data.roots.pool import RootPool, pool_path, read_roots
 from pondera.data.trace import (
     CLAIM_DRAW_UCI,
+    READABLE_GRAMMAR_VERSIONS,
     SIDECAR_SCHEMA,
     SIDECAR_SCHEMA_WIDE,
     TRACE_GRAMMAR_VERSION,
@@ -66,6 +72,7 @@ from pondera.data.trace import (
     decode_sidecar,
     parse_sidecar,
     replay,
+    sample_style,
     validate_root,
 )
 from pondera.uci_process import UciProcess
@@ -507,7 +514,18 @@ PRESENTATION_FIELDS = frozenset(
         "random_max_fraction",
     }
 )
-SYNTHESIS_FIELDS = frozenset({"confirmatory_repetition", "claim_draw"})
+SYNTHESIS_FIELDS_V2 = frozenset({"confirmatory_repetition", "claim_draw"})
+SYNTHESIS_FIELDS = frozenset(
+    {
+        "claim_draw",
+        "styles",
+        "sibling_reorder_p",
+        "refuted_drop_all_p",
+        "refuted_keep_all_p",
+        "refuted_min_keep",
+        "refuted_max_keep",
+    }
+)
 TEACHER_FIELDS = frozenset({"schema_version", "value_mate", "max_ply"})
 
 
@@ -593,12 +611,39 @@ def _release_identity_contract(release, root_count):
         raise ValueError("Release random cut interval is invalid")
 
     synthesis = metadata["synthesis"]
-    if not isinstance(synthesis, dict) or set(synthesis) != SYNTHESIS_FIELDS:
-        raise ValueError("Release synthesis identity is incomplete")
-    if synthesis["confirmatory_repetition"] != "faithful":
-        raise ValueError("Release confirmatory repetitions are not faithful")
-    if not isinstance(synthesis["claim_draw"], bool):
-        raise ValueError("Release draw claim setting is invalid")
+    grammar_version = release.get("grammar_version", TRACE_GRAMMAR_VERSION)
+    if (
+        grammar_version == 2
+        and isinstance(synthesis, dict)
+        and set(synthesis) == SYNTHESIS_FIELDS_V2
+    ):
+        if synthesis["confirmatory_repetition"] != "faithful":
+            raise ValueError("Release confirmatory repetitions are not faithful")
+        if not isinstance(synthesis["claim_draw"], bool):
+            raise ValueError("Release draw claim setting is invalid")
+    else:
+        if not isinstance(synthesis, dict) or set(synthesis) != SYNTHESIS_FIELDS:
+            raise ValueError("Release synthesis identity is incomplete")
+        if not isinstance(synthesis["claim_draw"], bool):
+            raise ValueError("Release draw claim setting is invalid")
+        parse_styles(synthesis["styles"])
+        for field in (
+            "sibling_reorder_p",
+            "refuted_drop_all_p",
+            "refuted_keep_all_p",
+            "refuted_min_keep",
+            "refuted_max_keep",
+        ):
+            if not _is_probability(synthesis[field]):
+                raise ValueError(f"Release synthesis {field} is invalid")
+        if (
+            float(synthesis["refuted_drop_all_p"])
+            + float(synthesis["refuted_keep_all_p"])
+            > 1.0 + 1e-9
+        ):
+            raise ValueError("Release synthesis refutation probabilities exceed one")
+        if float(synthesis["refuted_min_keep"]) > float(synthesis["refuted_max_keep"]):
+            raise ValueError("Release synthesis refutation keep interval is invalid")
 
     root_selection = metadata["root_selection"]
     if (
@@ -648,6 +693,7 @@ def _validate_shard_rows(
     shard,
     presentations,
     recipe,
+    styles,
     seed,
     expected_roots=None,
 ):
@@ -700,7 +746,6 @@ def _validate_shard_rows(
                     )
         if board.turn != (row["turn"] == "white"):
             raise ValueError(f"Root turn disagrees with FEN: {root_id}")
-        effective_width = min(teacher_width, legal_width)
         max_teacher_width = max(max_teacher_width, teacher_width)
         repetition = row["repetition"]
         if not _is_int(repetition, 1) or repetition > 4:
@@ -711,7 +756,6 @@ def _validate_shard_rows(
             tokens,
             row["fen"],
             repetition,
-            teacher_width=effective_width,
         )
         max_trace = max(max_trace, length)
 
@@ -726,13 +770,54 @@ def _validate_shard_rows(
             and board.halfmove_clock < 100
         ):
             raise ValueError(f"Draw claim is not justified: {root_id}")
-        if presentation == "zero" and final_index:
-            raise ValueError(f"Zero presentation contains thought: {root_id}")
-        narrated_rounds = sum(step.operation == "depth" for step in program.steps)
-        if narrated_rounds > depth or (
-            presentation == "full" and narrated_rounds != depth
-        ):
-            raise ValueError(f"Trace rounds differ from the requested depth: {root_id}")
+        if presentation == "zero":
+            if final_index:
+                raise ValueError(f"Zero presentation contains thought: {root_id}")
+        else:
+            thought_steps = [step for step in program.steps if step.start < final_index]
+            if not thought_steps or not any(
+                step.operation == "move" and len(step.path) == 1
+                for step in thought_steps
+            ):
+                raise ValueError(f"Nonzero presentation has no root move: {root_id}")
+            narrated_rounds = sum(step.operation == "depth" for step in thought_steps)
+            if narrated_rounds > depth:
+                raise ValueError(f"Trace rounds exceed the requested depth: {root_id}")
+            if presentation == "full":
+                style = sample_style(styles, seed, root_id)
+                last_thought = thought_steps[-1]
+                if last_thought.operation != "evaluate" or last_thought.path != ():
+                    raise ValueError(
+                        f"Complete thought does not end with a root evaluation: {root_id}"
+                    )
+                if style == "full_id":
+                    if (
+                        narrated_rounds != depth
+                        or thought_steps[0].operation != "depth"
+                    ):
+                        raise ValueError(
+                            f"Trace rounds differ from the requested depth: {root_id}"
+                        )
+                elif style == "sparse_id":
+                    expected_max = depth if depth <= 3 else depth - 1
+                    if (
+                        thought_steps[0].operation != "depth"
+                        or not 1 <= narrated_rounds <= expected_max
+                    ):
+                        raise ValueError(
+                            f"Sparse trace rounds are out of range: {root_id}"
+                        )
+                elif style == "deepest_dfs":
+                    if narrated_rounds != 0 or thought_steps[0].operation != "move":
+                        raise ValueError(
+                            f"Direct deepest trace contains unexpected DEPTH: {root_id}"
+                        )
+                elif style == "focused":
+                    max_rounds = 0 if depth == 1 else min(3, depth)
+                    if narrated_rounds > max_rounds:
+                        raise ValueError(
+                            f"Focused trace rounds exceed their bound: {root_id}"
+                        )
         mate_distance = None
         mate_index = final_index + 3
         if mate_index < len(tokens) and MATE_WIN <= int(tokens[mate_index]) < PAD:
@@ -816,17 +901,19 @@ def validate_release(directory, roots=None, workers=8):
         dropped_ids.add(entry["root_id"])
     if release.get("format_version") not in READABLE_DATA_FORMATS:
         raise ValueError("Release format version is unsupported")
-    expected_metadata = {
-        "grammar_version": TRACE_GRAMMAR_VERSION,
-        "tokenizer_version": CHESS_TOKENIZER_VERSION,
-    }
-    for key, value in expected_metadata.items():
-        if release.get(key) != value:
-            raise ValueError(f"Release metadata {key} is unsupported")
+    if release.get("grammar_version") not in READABLE_GRAMMAR_VERSIONS:
+        raise ValueError("Release metadata grammar_version is unsupported")
+    if release.get("tokenizer_version") != CHESS_TOKENIZER_VERSION:
+        raise ValueError("Release metadata tokenizer_version is unsupported")
     complete = sum(shard["rows"] for shard in release["shards"])
     metadata = validate_release_identity(release)
     teacher = metadata["teacher"]
     recipe = parse_recipe(metadata["recipe"])
+    styles = (
+        FAITHFUL_STYLES
+        if release["grammar_version"] == 2
+        else parse_styles(metadata["synthesis"]["styles"])
+    )
     seed = metadata["root_selection"]["seed"]
     presentations = tuple(name for name, _ in recipe.presentations)
     expected = None
@@ -846,6 +933,7 @@ def validate_release(directory, roots=None, workers=8):
     context = (
         presentations,
         recipe,
+        styles,
         seed,
         expected,
     )

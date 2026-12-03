@@ -11,6 +11,13 @@ from pondera.chess.vocabulary import CHESS_VOCAB_SIZE
 
 DEFAULT_CONFIG_PATH = Path("configs/data.toml")
 PRESENTATION_NAMES = ("zero", "full", "random")
+STYLE_NAMES = ("full_id", "sparse_id", "deepest_dfs", "focused")
+FAITHFUL_STYLES = (
+    ("deepest_dfs", 0.0),
+    ("focused", 0.0),
+    ("full_id", 1.0),
+    ("sparse_id", 0.0),
+)
 
 
 def _integer(section, name, value, minimum=None):
@@ -73,6 +80,16 @@ def _presentation_key(value):
     return value
 
 
+def _style_key(value):
+    if value not in STYLE_NAMES:
+        raise ValueError(f"style must be one of {STYLE_NAMES}")
+    return value
+
+
+def parse_styles(values):
+    return _distribution("synthesis", "styles", values, _style_key)
+
+
 @dataclass(frozen=True)
 class PgnSourceConfig:
     name: str
@@ -113,6 +130,12 @@ class SynthesisConfig:
     board_frontier_p: float
     random_min_fraction: float
     random_max_fraction: float
+    styles: tuple = FAITHFUL_STYLES
+    sibling_reorder_p: float = 0.0
+    refuted_drop_all_p: float = 0.0
+    refuted_keep_all_p: float = 1.0
+    refuted_min_keep: float = 0.2
+    refuted_max_keep: float = 0.8
 
 
 @dataclass(frozen=True)
@@ -194,8 +217,13 @@ class DataConfig:
 
     def synthesis_dict(self):
         return {
-            "confirmatory_repetition": "faithful",
             "claim_draw": self.synthesis.claim_draw,
+            "styles": dict(self.synthesis.styles),
+            "sibling_reorder_p": self.synthesis.sibling_reorder_p,
+            "refuted_drop_all_p": self.synthesis.refuted_drop_all_p,
+            "refuted_keep_all_p": self.synthesis.refuted_keep_all_p,
+            "refuted_min_keep": self.synthesis.refuted_min_keep,
+            "refuted_max_keep": self.synthesis.refuted_max_keep,
         }
 
 
@@ -349,6 +377,12 @@ def load_config(path=DEFAULT_CONFIG_PATH):
             "presentations",
             "random_min_fraction",
             "random_max_fraction",
+            "styles",
+            "sibling_reorder_p",
+            "refuted_drop_all_p",
+            "refuted_keep_all_p",
+            "refuted_min_keep",
+            "refuted_max_keep",
         },
     )
     if not isinstance(synthesis["claim_draw"], bool):
@@ -356,6 +390,7 @@ def load_config(path=DEFAULT_CONFIG_PATH):
     presentations = _distribution(
         "synthesis", "presentations", synthesis["presentations"], _presentation_key
     )
+    styles = parse_styles(synthesis["styles"])
     minimum = _probability(
         "synthesis", "random_min_fraction", synthesis["random_min_fraction"]
     )
@@ -364,6 +399,29 @@ def load_config(path=DEFAULT_CONFIG_PATH):
     )
     if minimum >= maximum:
         raise ValueError("[synthesis] random cut interval must be nonempty")
+    sibling_reorder_p = _probability(
+        "synthesis", "sibling_reorder_p", synthesis["sibling_reorder_p"]
+    )
+    refuted_drop_all_p = _probability(
+        "synthesis", "refuted_drop_all_p", synthesis["refuted_drop_all_p"]
+    )
+    refuted_keep_all_p = _probability(
+        "synthesis", "refuted_keep_all_p", synthesis["refuted_keep_all_p"]
+    )
+    if refuted_drop_all_p + refuted_keep_all_p > 1.0 + 1e-9:
+        raise ValueError(
+            "[synthesis] refuted_drop_all_p + refuted_keep_all_p must not exceed 1"
+        )
+    refuted_min_keep = _probability(
+        "synthesis", "refuted_min_keep", synthesis["refuted_min_keep"]
+    )
+    refuted_max_keep = _probability(
+        "synthesis", "refuted_max_keep", synthesis["refuted_max_keep"]
+    )
+    if refuted_min_keep > refuted_max_keep:
+        raise ValueError(
+            "[synthesis] refuted_min_keep must not exceed refuted_max_keep"
+        )
     synthesis = SynthesisConfig(
         synthesis["claim_draw"],
         _probability(
@@ -372,6 +430,12 @@ def load_config(path=DEFAULT_CONFIG_PATH):
         _probability("synthesis", "board_frontier_p", synthesis["board_frontier_p"]),
         minimum,
         maximum,
+        styles,
+        sibling_reorder_p,
+        refuted_drop_all_p,
+        refuted_keep_all_p,
+        refuted_min_keep,
+        refuted_max_keep,
     )
 
     release = _table(

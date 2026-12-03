@@ -28,7 +28,7 @@ from pondera.data.dataset import (
     write_manifest,
 )
 from pondera.data.packing import PACKED_FORMAT_VERSION, PRESENTATION_CODES, SPLIT_CODES
-from pondera.data.trace import TRACE_GRAMMAR_VERSION
+from pondera.data.trace import READABLE_GRAMMAR_VERSIONS, TRACE_GRAMMAR_VERSION
 from pondera.data.trace_encoding import (
     MERGE_BOUNDARIES,
     TraceEncoder,
@@ -257,13 +257,13 @@ def _encode_dataset(
         raise ValueError("The uint16 layout needs vocabulary size below 65536")
     source = Path(source)
     manifest = read_release(source)
+    grammar_version = TRACE_GRAMMAR_VERSION
     if manifest:
-        for field, expected in (
-            ("grammar_version", TRACE_GRAMMAR_VERSION),
-            ("tokenizer_version", CHESS_TOKENIZER_VERSION),
-        ):
-            if manifest.get(field) != expected:
-                raise ValueError(f"Unsupported {field} in {source}")
+        grammar_version = manifest.get("grammar_version")
+        if grammar_version not in READABLE_GRAMMAR_VERSIONS:
+            raise ValueError(f"Unsupported grammar_version in {source}")
+        if manifest.get("tokenizer_version") != CHESS_TOKENIZER_VERSION:
+            raise ValueError(f"Unsupported tokenizer_version in {source}")
     started = time.monotonic()
     workspace = output.with_name(f".{output.name}.encoding")
     dataset = workspace / "packed"
@@ -272,7 +272,7 @@ def _encode_dataset(
     identity = {
         "format_version": PACKED_FORMAT_VERSION,
         "source": _source_key(source, manifest, sources),
-        "grammar_version": TRACE_GRAMMAR_VERSION,
+        "grammar_version": grammar_version,
         "tokenizer_version": CHESS_TOKENIZER_VERSION,
         "merge_boundaries": MERGE_BOUNDARIES,
         "merge_entries": [list(entry) for entry in dictionary.entries],

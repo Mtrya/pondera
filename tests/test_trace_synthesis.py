@@ -1,5 +1,6 @@
 import json
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from trace_fixtures import engine_order_sidecar_lines
@@ -8,13 +9,15 @@ from pondera.chess import _rules as rules
 from pondera.chess.codec import mate_token, value_bin
 from pondera.chess.tracker import PathTracker
 from pondera.chess.vocabulary import (
+    DEPTH,
     END,
     FINAL,
     MATE_LOSS,
     MATE_WIN,
+    REFUTED,
     VALUE,
 )
-from pondera.data.config import load_config
+from pondera.data.config import FAITHFUL_STYLES, STYLE_NAMES, load_config
 from pondera.data.trace import (
     DRAW_CLAIM_BOUND,
     PRESENTATIONS,
@@ -51,9 +54,34 @@ def load_case(name, teacher_width=1):
     return sidecar, root
 
 
-def synthesize_case(name, seed=640, teacher_width=1):
-    sidecar, root = load_case(name, teacher_width)
+def faithful_config():
     config = load_config()
+    return replace(
+        config,
+        synthesis=replace(
+            config.synthesis,
+            styles=FAITHFUL_STYLES,
+            sibling_reorder_p=0.0,
+            refuted_drop_all_p=0.0,
+            refuted_keep_all_p=1.0,
+        ),
+    )
+
+
+def style_config(style, **overrides):
+    config = load_config()
+    styles = tuple(
+        (name, 1.0 if name == style else 0.0) for name in sorted(STYLE_NAMES)
+    )
+    return replace(
+        config,
+        synthesis=replace(config.synthesis, styles=styles, **overrides),
+    )
+
+
+def synthesize_case(name, seed=640, teacher_width=1, config=None):
+    sidecar, root = load_case(name, teacher_width)
+    config = faithful_config() if config is None else config
     return sidecar, root, synthesize_root(sidecar, root, config, seed=seed)
 
 
@@ -97,12 +125,13 @@ class MateConversionTests(unittest.TestCase):
 
 class SynthesisTests(unittest.TestCase):
     def test_assigned_presentation_preserves_the_row(self):
+        config = load_config()
         sidecar, root, reference = synthesize_case(
-            "middlegame_black_w3", teacher_width=3
+            "middlegame_black_w3", teacher_width=3, config=config
         )
         for presentation in PRESENTATIONS:
             assigned = synthesize_root(
-                sidecar, {**root, "presentation": presentation}, load_config()
+                sidecar, {**root, "presentation": presentation}, config
             )
             self.assertEqual(set(assigned.rows), {presentation})
             self.assertEqual(assigned.rows[presentation], reference.rows[presentation])
@@ -146,7 +175,6 @@ class SynthesisTests(unittest.TestCase):
                         row.tokens,
                         root["fen"],
                         root["repetition"],
-                        teacher_width=1,
                     )
                     self.assertEqual(tuple(program.tokens), row.tokens)
                     final = next(
@@ -177,7 +205,6 @@ class SynthesisTests(unittest.TestCase):
                     synthesized.rows["full"].tokens,
                     root["fen"],
                     root["repetition"],
-                    teacher_width=1,
                 )
                 events = accepted_events(sidecar)
                 for index, step in enumerate(program.steps):
@@ -204,7 +231,6 @@ class SynthesisTests(unittest.TestCase):
                     synthesized.rows["full"].tokens,
                     root["fen"],
                     root["repetition"],
-                    teacher_width=1,
                 )
                 events = accepted_events(sidecar)
                 previous_round = 0
@@ -306,14 +332,13 @@ class SynthesisTests(unittest.TestCase):
 
     def test_even_ply_checkmate_evaluates_as_a_root_loss(self):
         sidecar, root = load_case("mate_in_2_loss_d2")
-        config = load_config()
+        config = faithful_config()
         synthesized = synthesize_root(sidecar, root, config, seed=640)
         full = synthesized.rows["full"]
         program = replay(
             full.tokens,
             root["fen"],
             root["repetition"],
-            teacher_width=1,
         )
         terminal = next(
             step
@@ -333,7 +358,7 @@ class SynthesisTests(unittest.TestCase):
         self.assertEqual(len(sidecar.round_ends), 4)
         self.assertEqual({end["rank"][0]["raw"] for end in sidecar.round_ends}, {31999})
         full = synthesized.rows["full"]
-        program = replay(full.tokens, root["fen"], root["repetition"], teacher_width=1)
+        program = replay(full.tokens, root["fen"], root["repetition"])
         root_evaluations = [
             full.tokens[step.start]
             for step in program.steps
@@ -348,7 +373,7 @@ class SynthesisTests(unittest.TestCase):
         full = synthesized.rows["full"]
         self.assertEqual(full.final_move, "<claim_draw>")
         final_start = full.tokens.index(FINAL)
-        program = replay(full.tokens, root["fen"], root["repetition"], teacher_width=1)
+        program = replay(full.tokens, root["fen"], root["repetition"])
         final = next(step for step in program.steps if step.operation == "final")
         self.assertEqual(final.uci, "<claim_draw>")
         self.assertEqual(
@@ -369,7 +394,7 @@ class SynthesisTests(unittest.TestCase):
         claimed = synthesize_root(sidecar, root, config, seed=640)
         full = claimed.rows["full"]
         self.assertEqual(full.final_move, "<claim_draw>")
-        replay(full.tokens, root["fen"], root["repetition"], teacher_width=1)
+        replay(full.tokens, root["fen"], root["repetition"])
 
     def test_wide_teacher_writes_one_exact_line_per_pv_line(self):
         for name in W3_CASES:
@@ -380,7 +405,6 @@ class SynthesisTests(unittest.TestCase):
                     full.tokens,
                     root["fen"],
                     root["repetition"],
-                    teacher_width=sidecar.width,
                 )
                 written = {}
                 round_number = 0
@@ -413,7 +437,6 @@ class SynthesisTests(unittest.TestCase):
                 row.tokens,
                 root["fen"],
                 root["repetition"],
-                teacher_width=sidecar.width,
             )
         for end in sidecar.round_ends:
             self.assertEqual(len(end["rank"]), sidecar.width)
@@ -425,13 +448,13 @@ class SynthesisTests(unittest.TestCase):
         )
         sidecar = parse_sidecar(lines, teacher_width=3)
         root = json.loads((directory / "root.json").read_text(encoding="utf-8"))
-        config = load_config()
+        config = faithful_config()
         synthesized = synthesize_root(sidecar, root, config, seed=640)
         top = sidecar.round_ends[0]["rank"]
         self.assertEqual([entry["move"] for entry in top[:2]], ["c5f2", "f6e4"])
         self.assertLess(top[0]["raw"], top[1]["raw"])
         full = synthesized.rows["full"]
-        program = replay(full.tokens, root["fen"], root["repetition"], teacher_width=3)
+        program = replay(full.tokens, root["fen"], root["repetition"])
         written = {
             step.path: full.tokens[step.start]
             for index, step in enumerate(program.steps)
@@ -467,7 +490,7 @@ class SynthesisTests(unittest.TestCase):
         sidecar, root, synthesized = synthesize_case("middlegame_black_d4")
         self.assertEqual(root["turn"], "black")
         full = synthesized.rows["full"]
-        program = replay(full.tokens, root["fen"], root["repetition"], teacher_width=1)
+        program = replay(full.tokens, root["fen"], root["repetition"])
         self.assertTrue(program.mirrored)
         # Replay returns absolute moves even though the stored tokens are
         # rank-reflected; every written move must be legal in the absolute frame.
@@ -554,9 +577,204 @@ class MalformedSidecarTests(unittest.TestCase):
         self.assertLess(len(kept), len(events))
         sidecar = parse_sidecar(self.renumber([json.dumps(event) for event in kept]))
         root = json.loads((FIXTURES / "start_d4" / "root.json").read_text())
-        config = load_config()
+        config = faithful_config()
         with self.assertRaises(SynthesisError):
             synthesize_root(sidecar, root, config, seed=640)
+
+
+class DiversifiedSynthesisTests(unittest.TestCase):
+    def test_all_styles_replay_and_match_sidecar_evidence(self):
+        all_cases = [
+            *((name, 1) for name in CASES),
+            *((name, 3) for name in W3_CASES),
+        ]
+        for style in STYLE_NAMES:
+            config = style_config(
+                style,
+                sibling_reorder_p=1.0,
+                refuted_drop_all_p=0.0,
+                refuted_keep_all_p=0.0,
+                refuted_min_keep=0.5,
+                refuted_max_keep=0.5,
+            )
+            for name, width in all_cases:
+                sidecar, root = load_case(name, teacher_width=width)
+                # Build independent oracle maps directly from the raw sidecar.
+                exact_paths = {
+                    tuple(event["path"])
+                    for event in sidecar.candidates
+                    if event["call"] in {"first", "promote"}
+                    and event["bound"] == "exact"
+                }
+                refuted_paths = {
+                    tuple(event["path"])
+                    for event in sidecar.candidates
+                    if event["call"] in {"probe", "rescore"}
+                    and event["bound"] == "lower"
+                    and event["window"]["beta"] - event["window"]["alpha"] == 1
+                }
+                for seed in (640, 641, 642, 643):
+                    with self.subTest(style=style, case=name, seed=seed):
+                        synthesized = synthesize_root(sidecar, root, config, seed=seed)
+                        full = synthesized.rows["full"]
+                        full_prog = replay(full.tokens, root["fen"], root["repetition"])
+                        rand = synthesized.rows["random"]
+                        rand_prog = replay(rand.tokens, root["fen"], root["repetition"])
+                        zero = synthesized.rows["zero"]
+                        replay(zero.tokens, root["fen"], root["repetition"])
+                        self.assertEqual(
+                            {full.final_move, rand.final_move, zero.final_move},
+                            {full_prog.final_move},
+                        )
+                        # Every random presentation cuts strictly inside thought
+                        # after at least one root move (never DEPTH FINAL).
+                        rand_final = next(
+                            step.start
+                            for step in rand_prog.steps
+                            if step.operation == "final"
+                        )
+                        full_final = next(
+                            step.start
+                            for step in full_prog.steps
+                            if step.operation == "final"
+                        )
+                        self.assertLess(rand_final, full_final)
+                        self.assertTrue(
+                            any(
+                                step.operation == "move" and len(step.path) == 1
+                                for step in rand_prog.steps
+                                if step.start < rand_final
+                            )
+                        )
+                        thought_steps = [
+                            step for step in full_prog.steps if step.start < full_final
+                        ]
+                        self.assertEqual(thought_steps[-1].operation, "evaluate")
+                        self.assertEqual(thought_steps[-1].path, ())
+                        for step in thought_steps:
+                            if step.operation == "evaluate" and step.path:
+                                self.assertIn(step.path, exact_paths)
+                            elif step.operation == "refuted":
+                                self.assertIn(step.path, refuted_paths)
+                        # No duplicate consecutive BOARD observations at the same node.
+                        for prev, curr in zip(thought_steps, thought_steps[1:]):
+                            self.assertFalse(
+                                prev.operation == "board" and curr.operation == "board"
+                            )
+                        if style == "deepest_dfs":
+                            self.assertNotIn(DEPTH, full.tokens)
+                            self.assertEqual(thought_steps[0].operation, "move")
+                        elif style == "focused":
+                            # Focused passes never emit root REFUTED.
+                            self.assertFalse(
+                                any(
+                                    step.operation == "refuted" and len(step.path) == 1
+                                    for step in thought_steps
+                                )
+                            )
+
+    def test_deepest_dfs_never_narrows_wide_root_to_top_one_and_drops_root_refuted(
+        self,
+    ):
+        sidecar, root = load_case("middlegame_black_w3", teacher_width=3)
+        config = style_config(
+            "deepest_dfs",
+            sibling_reorder_p=0.0,
+            refuted_drop_all_p=0.0,
+            refuted_keep_all_p=1.0,
+        )
+        seen_narrow = False
+        seen_full_width = False
+        first_moves = set()
+        for seed in range(600, 640):
+            synthesized = synthesize_root(sidecar, root, config, seed=seed)
+            full = synthesized.rows["full"]
+            program = replay(full.tokens, root["fen"], root["repetition"])
+            final_start = next(
+                step.start for step in program.steps if step.operation == "final"
+            )
+            thought = [step for step in program.steps if step.start < final_start]
+            root_exacts = [
+                step.path[0]
+                for step in thought
+                if step.operation == "evaluate" and len(step.path) == 1
+            ]
+            root_refuteds = [
+                step
+                for step in thought
+                if step.operation == "refuted" and len(step.path) == 1
+            ]
+            # Never narrowed to a single candidate on a multi-candidate root.
+            self.assertGreaterEqual(len(root_exacts), 2)
+            first_moves.add(root_exacts[0])
+            if len(root_exacts) < 3:
+                seen_narrow = True
+                self.assertEqual(root_refuteds, [])
+            else:
+                seen_full_width = True
+        self.assertTrue(seen_narrow)
+        self.assertTrue(seen_full_width)
+        self.assertGreaterEqual(len(first_moves), 2)
+
+    def test_focused_preserves_shallow_leader_mind_change(self):
+        # In start_d4, round 1 ranks e2e4 first while deepest round 4 ranks g1f3 first.
+        sidecar, root = load_case("start_d4", teacher_width=1)
+        self.assertNotEqual(
+            sidecar.round_ends[0]["rank"][0]["move"],
+            sidecar.round_ends[-1]["rank"][0]["move"],
+        )
+        config = style_config("focused")
+        seen_with_depth = False
+        seen_without_depth = False
+        seen_both_leaders = False
+        for seed in range(600, 640):
+            synthesized = synthesize_root(sidecar, root, config, seed=seed)
+            full = synthesized.rows["full"]
+            program = replay(full.tokens, root["fen"], root["repetition"])
+            final_start = next(
+                step.start for step in program.steps if step.operation == "final"
+            )
+            thought = [step for step in program.steps if step.start < final_start]
+            root_moves = {
+                step.path[0]
+                for step in thought
+                if step.operation == "evaluate" and len(step.path) == 1
+            }
+            if DEPTH in full.tokens[:final_start]:
+                seen_with_depth = True
+            else:
+                seen_without_depth = True
+            if {
+                sidecar.round_ends[0]["rank"][0]["move"],
+                sidecar.round_ends[-1]["rank"][0]["move"],
+            } <= root_moves:
+                seen_both_leaders = True
+        self.assertTrue(seen_with_depth)
+        self.assertTrue(seen_without_depth)
+        self.assertTrue(seen_both_leaders)
+
+    def test_refuted_pruning_and_cache_immutability(self):
+        sidecar, root = load_case("middlegame_black_w3", teacher_width=3)
+        baseline = synthesize_root(sidecar, root, faithful_config(), seed=640)
+        self.assertIn(REFUTED, baseline.rows["full"].tokens)
+
+        reordered = synthesize_root(
+            sidecar,
+            root,
+            style_config(
+                "full_id",
+                sibling_reorder_p=1.0,
+                refuted_drop_all_p=1.0,
+                refuted_keep_all_p=0.0,
+            ),
+            seed=640,
+        )
+        self.assertNotIn(REFUTED, reordered.rows["full"].tokens)
+
+        # Re-synthesizing faithfully on the same Sidecar instance must reproduce
+        # the exact baseline, proving cached candidate lists were not mutated.
+        again = synthesize_root(sidecar, root, faithful_config(), seed=640)
+        self.assertEqual(again.rows["full"], baseline.rows["full"])
 
 
 if __name__ == "__main__":

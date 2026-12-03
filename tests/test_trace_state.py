@@ -222,22 +222,22 @@ class VisitStateTests(unittest.TestCase):
         )
 
     def test_refutation_counts_other_exact_children(self):
-        two_exact = [
+        one_exact = [
             DEPTH,
             move_token("e2e4"),
             value_token(0.1),
             RESET,
-            move_token("d2d4"),
-            value_token(0.2),
-            RESET,
             move_token("c2c4"),
             REFUTED,
         ]
-        complete = two_exact + [FINAL, move_token("e2e4"), value_token(0.1), END]
-        replay(complete, rules.STARTING_FEN, teacher_width=2)
-        with self.assertRaises(TraceError) as context:
-            replay(complete, rules.STARTING_FEN, teacher_width=3)
-        self.assertEqual(context.exception.tag, "refuted_without_reference")
+        complete = one_exact + [FINAL, move_token("e2e4"), value_token(0.1), END]
+        replay(complete, rules.STARTING_FEN)
+
+        # Without any exact sibling, root REFUTED is still illegal.
+        self.assertIllegal(
+            [DEPTH, move_token("c2c4"), REFUTED],
+            "refuted_without_reference",
+        )
 
         # The current candidate's own earlier exact value is not a reference.
         self.assertIllegal(
@@ -288,8 +288,38 @@ class VisitStateTests(unittest.TestCase):
         )
 
     def test_depth_rules(self):
-        self.assertIllegal([move_token("e2e4")], "move_before_depth")
+        # Thought may begin directly with a legal root move (implicit round 1),
+        # and DEPTH may still open a subsequent round at the root.
+        direct = [
+            move_token("e2e4"),
+            value_token(0.1),
+            RESET,
+            move_token("d2d4"),
+            value_token(0.2),
+            RESET,
+            DEPTH,
+            move_token("e2e4"),
+            value_token(0.15),
+            RESET,
+            value_token(0.15),
+            FINAL,
+            move_token("e2e4"),
+            value_token(0.15),
+            END,
+        ]
+        program = replay(direct, rules.STARTING_FEN)
+        self.assertEqual(program.steps[0].operation, "move")
+        self.assertEqual(sum(step.operation == "depth" for step in program.steps), 1)
+        # An illegal opening move must not open an implicit round.
+        writer = TraceWriter(rules.STARTING_FEN)
+        with self.assertRaises(ValueError):
+            writer.move("e2e5")
+        self.assertEqual(writer.path, ())
+        writer.depth()
+        self.assertEqual(writer.steps[0].operation, "depth")
+
         self.assertIllegal([value_token(0.1)], "evaluation_before_depth")
+        self.assertIllegal([RESET], "reset_before_depth")
         self.assertIllegal([DEPTH, move_token("e2e4"), DEPTH], "depth_at_depth")
         self.assertIllegal([DEPTH, DEPTH], "depth_without_candidate")
         self.assertIllegal([DEPTH, value_token(0.1), DEPTH], "depth_without_candidate")
@@ -658,8 +688,12 @@ class MaskParityTests(unittest.TestCase):
 
     def test_mask_states_match_the_grammar(self):
         writer = TraceWriter(rules.STARTING_FEN)
-        self.assertEqual(writer.allowed_tokens(False), (DEPTH,))
-        self.assertEqual(writer.allowed_tokens(True), (DEPTH, FINAL))
+        root_moves = {
+            move_token(move.uci())
+            for move in rules.Board(rules.STARTING_FEN).legal_moves
+        }
+        self.assertEqual(set(writer.allowed_tokens(False)), {DEPTH, *root_moves})
+        self.assertEqual(set(writer.allowed_tokens(True)), {DEPTH, FINAL, *root_moves})
         writer.depth()
         allowed = writer.allowed_tokens(True)
         self.assertIn(FINAL, allowed)

@@ -21,7 +21,7 @@ from pondera.data.dataset import (
     parquet_sources,
     read_release,
 )
-from pondera.data.trace import TRACE_GRAMMAR_VERSION
+from pondera.data.trace import READABLE_GRAMMAR_VERSIONS
 
 SPLIT_NAMES = {"train": "train", "val": "validation"}
 MAX_PART_BYTES = 256 * 1024**2
@@ -152,7 +152,7 @@ def export_hf(release, output, batch_size=1024, *, max_part_bytes=MAX_PART_BYTES
         raise ValueError(
             f"Unsupported release format_version: {manifest.get('format_version')}"
         )
-    if manifest.get("grammar_version") != TRACE_GRAMMAR_VERSION:
+    if manifest.get("grammar_version") not in READABLE_GRAMMAR_VERSIONS:
         raise ValueError(
             f"Unsupported release grammar_version: {manifest.get('grammar_version')}"
         )

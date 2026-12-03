@@ -29,7 +29,7 @@ from pondera.data.dataset import (
     parquet_sources,
     read_release,
 )
-from pondera.data.trace import TRACE_GRAMMAR_VERSION
+from pondera.data.trace import READABLE_GRAMMAR_VERSIONS
 from pondera.data.trace_encoding import (
     MERGE_BOUNDARIES,
     STANDALONE_ATOMS,
@@ -109,12 +109,10 @@ def load_rows(release, *, max_roots=None, workers=1, split=None):
     release = Path(release)
     manifest = read_release(release)
     if manifest:
-        for field, expected in (
-            ("grammar_version", TRACE_GRAMMAR_VERSION),
-            ("tokenizer_version", CHESS_TOKENIZER_VERSION),
-        ):
-            if manifest.get(field) != expected:
-                raise ValueError(f"Unsupported {field} in {release}")
+        if manifest.get("grammar_version") not in READABLE_GRAMMAR_VERSIONS:
+            raise ValueError(f"Unsupported grammar_version in {release}")
+        if manifest.get("tokenizer_version") != CHESS_TOKENIZER_VERSION:
+            raise ValueError(f"Unsupported tokenizer_version in {release}")
     tasks = (
         (path, expected, str(release), split, max_roots)
         for path, expected, _ in parquet_sources(release, manifest)
