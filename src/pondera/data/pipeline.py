@@ -109,6 +109,10 @@ class EngineTimeoutError(CollectionError):
     """The engine exceeded the per-root deadline; the root is dropped."""
 
 
+class SidecarLimitError(CollectionError):
+    """The engine sidecar exceeds the decodable size; the root is dropped."""
+
+
 class EngineStartupError(CollectionError):
     """The worker cannot start an engine; no root attempt was made."""
 
@@ -119,6 +123,11 @@ class EngineStartupError(CollectionError):
 # from burning one retry budget on every remaining root.
 MAX_ROOT_ATTEMPTS = 3
 MAX_RUN_FAILURES = 64
+
+# A sidecar must decode inside one worker's memory budget. A search tree
+# beyond it (e.g. a sparse endgame explored to full depth) is dropped like a
+# timeout instead of killing the worker that decodes it.
+MAX_SIDECAR_BYTES = 2**30
 
 
 def _root_teacher(root):
@@ -466,10 +475,10 @@ def _cached_or_capped(cache, index, root):
     return None, None, cache.dropped(index, root) is not None
 
 
-def _note_dropped(cache, index, root):
-    cache.record_dropped(index, root, "engine timed out")
+def _note_dropped(cache, index, root, reason="engine timed out"):
+    cache.record_dropped(index, root, reason)
     print(
-        f"shard {index:06d} root {root['root_id']}: dropped after engine timeout",
+        f"shard {index:06d} root {root['root_id']}: dropped: {reason}",
         flush=True,
     )
 
@@ -1080,6 +1089,11 @@ def _engine_sidecar(engine, root):
             raise CollectionError(f"{error} for root {root['root_id']}") from error
         if not trace_path.is_file():
             raise CollectionError(f"Engine wrote no sidecar for root {root['root_id']}")
+        if (size := trace_path.stat().st_size) > MAX_SIDECAR_BYTES:
+            raise SidecarLimitError(
+                f"Engine sidecar for root {root['root_id']} is {size} bytes"
+                f" and exceeds the {MAX_SIDECAR_BYTES}-byte decode budget"
+            )
         with trace_path.open("rb") as handle:
             try:
                 sidecar = decode_sidecar(handle)
@@ -1269,8 +1283,10 @@ def _synthesize_groups(
                         record = _collect_root(
                             root, config, engine, engine_name, teacher, provider
                         )
-                    except EngineTimeoutError:
-                        _note_dropped(cache, index, root)
+                    except (EngineTimeoutError, SidecarLimitError) as error:
+                        _note_dropped(
+                            cache, index, root, str(error) or "engine timed out"
+                        )
                         if engine is not None:
                             engine.close(force=True)
                             engine = None
@@ -1371,8 +1387,8 @@ def _synthesize_groups(
                     future.result()
                 except EngineStartupError:
                     raise
-                except EngineTimeoutError:
-                    _note_dropped(cache, index, root)
+                except (EngineTimeoutError, SidecarLimitError) as error:
+                    _note_dropped(cache, index, root, str(error) or "engine timed out")
                 except CollectionError as error:
                     failures[position] = _note_failure(cache, run, index, root, error)
                 finished(index)
