@@ -45,7 +45,12 @@ from pondera.data.merge_profile import (
 )
 from pondera.data.packing import PackedDocuments
 from pondera.data.pipeline import EngineTimeoutError, produce_shards, validate_release
-from pondera.data.tokenize import CHECKPOINT_SHARDS, encode_dataset, merge_and_encode
+from pondera.data.tokenize import (
+    CHECKPOINT_SHARDS,
+    encode_dataset,
+    load_dictionary,
+    merge_and_encode,
+)
 from pondera.data.trace_encoding import TraceEncoder, encode_traces
 
 
@@ -307,6 +312,45 @@ class TokenizeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             merge_and_encode(self.source, output, config)
         self.assertFalse(output.exists())
+
+    def test_a_saved_dictionary_encodes_a_different_release_without_refitting(self):
+        from dataclasses import replace
+
+        config = replace(load_config().merge, vocab_size=CHESS_VOCAB_SIZE)
+        fitted = self.root / "fitted"
+        first = merge_and_encode(self.source, fitted, config)
+        checkpoint = fitted.parent / f"{fitted.name}.fit-checkpoint.json"
+        record = json.loads(checkpoint.read_text())
+        record["entries"] = [list(self.dictionary.entries[0])]
+        checkpoint.write_text(json.dumps(record) + "\n")
+        dictionary = load_dictionary(checkpoint)
+        shutil.rmtree(fitted)
+
+        other = self.root / "other-source"
+        shutil.copytree(self.source, other)
+        manifest = load_manifest(other / "release.json")
+        manifest["dataset_id"] = "replacement-dataset"
+        write_manifest(other / "release.json", manifest)
+
+        # The checkpoint guards its source, so the explicit dictionary is the
+        # cross-release path and must reach the encoded packing identity.
+        reused = merge_and_encode(
+            other, self.root / "reused", config, dictionary=dictionary
+        )
+        self.assertEqual(reused["documents"], first["documents"])
+        self.assertEqual(
+            load_manifest(self.root / "reused" / "packing.json")["merge_entries"],
+            [list(self.dictionary.entries[0])],
+        )
+        self.assertFalse(
+            (self.root / "reused.fit-checkpoint.json").exists(),
+            "A reused dictionary needs no new fit checkpoint",
+        )
+
+        malformed = self.root / "malformed.json"
+        malformed.write_text(json.dumps({"entries": [["not", "integers"]]}))
+        with self.assertRaises(ValueError):
+            load_dictionary(malformed)
 
     def test_encode_rejects_vocabulary_budgets_outside_packed_range(self):
         for size in (CHESS_VOCAB_SIZE - 1, 65536):

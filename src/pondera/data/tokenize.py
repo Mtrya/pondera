@@ -39,11 +39,15 @@ from pondera.data.trace_encoding import (
 CHECKPOINT_SHARDS = 64
 
 
-def merge_and_encode(source, output, config, *, max_document_tokens=131_072):
+def merge_and_encode(
+    source, output, config, *, max_document_tokens=131_072, dictionary=None
+):
     """Fit the configured total vocabulary size, then encode the complete dataset.
 
     Corpus sampling and optional holdout affect vocabulary fitting only.
     The output keeps all source rows and their training split membership.
+    A supplied dictionary skips the fit and is validated against the flat
+    composite-token contract before encoding.
     """
     from pondera.data.merge_profile import peak_rss_bytes, render_report
 
@@ -71,9 +75,13 @@ def merge_and_encode(source, output, config, *, max_document_tokens=131_072):
         _sync_directory(profile)
 
     with _encoding_lock(output):
-        document, dictionary = _fitted_dictionary(
-            checkpoint_path(output), source, config.vocab_size, settings, options
-        )
+        if dictionary is None:
+            document, dictionary = _fitted_dictionary(
+                checkpoint_path(output), source, config.vocab_size, settings, options
+            )
+        else:
+            validate_trace_dictionary(dictionary)
+            write_profile = None
         summary = _encode_dataset(
             source,
             output,
@@ -84,6 +92,20 @@ def merge_and_encode(source, output, config, *, max_document_tokens=131_072):
             write_profile,
         )
     return {**summary, "workflow_seconds": time.monotonic() - started}
+
+
+def load_dictionary(path):
+    """Read a fitted dictionary (a fit checkpoint or saved copy) for reuse."""
+    record = json.loads(Path(path).read_text(encoding="utf-8"))
+    entries = record.get("entries") if isinstance(record, dict) else None
+    if not isinstance(entries, list) or not all(
+        isinstance(entry, list) and all(isinstance(value, int) for value in entry)
+        for entry in entries
+    ):
+        raise ValueError(f"Dictionary file has no integer merge entries: {path}")
+    dictionary = MergeDictionary([tuple(entry) for entry in entries])
+    validate_trace_dictionary(dictionary)
+    return dictionary
 
 
 def checkpoint_path(output):
