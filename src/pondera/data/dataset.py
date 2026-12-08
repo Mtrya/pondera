@@ -11,13 +11,11 @@ import pyarrow.parquet as pq
 
 from pondera.chess.vocabulary import CHESS_VOCAB_SIZE
 
-DATA_FORMAT_VERSION = 13
-READABLE_DATA_FORMATS = (12, DATA_FORMAT_VERSION)
+DATA_FORMAT_VERSION = 14
 TRACE_ARRAYS = ("trace_atom_ids", "trace_atom_count")
 HF_SCHEMA = pa.schema(
     [
         ("fen", pa.string()),
-        ("presentation", pa.string()),
         ("repetition", pa.int16()),
         ("turn", pa.string()),
         ("teacher_depth", pa.int16()),
@@ -26,6 +24,7 @@ HF_SCHEMA = pa.schema(
         ("final_move", pa.string()),
         ("final_value", pa.float32()),
         ("mate_distance", pa.int16()),
+        ("synthesis", pa.string()),
         ("source", pa.string()),
     ]
 )
@@ -108,6 +107,16 @@ def parquet_sources(directory, manifest=None):
         )
 
 
+def row_presentation(row):
+    """Return a row's presentation from its synthesis metadata."""
+    synthesis = row.get("synthesis")
+    if isinstance(synthesis, str):
+        synthesis = json.loads(synthesis)
+    if isinstance(synthesis, dict):
+        return synthesis.get("presentation")
+    return None
+
+
 def write_trace_rows(directory, rows):
     """Store unpadded rows with shared fields and local machine arrays."""
     directory = Path(directory)
@@ -115,6 +124,9 @@ def write_trace_rows(directory, rows):
     records = [
         {
             **row,
+            "synthesis": json.dumps(row["synthesis"], sort_keys=True)
+            if isinstance(row.get("synthesis"), dict)
+            else row.get("synthesis"),
             "source": json.dumps(row["source"], sort_keys=True)
             if row.get("source") is not None
             else None,
@@ -128,17 +140,18 @@ def write_trace_rows(directory, rows):
         compression="zstd",
         compression_level=3,
         row_group_size=1024,
-        use_dictionary=["presentation", "turn", "split", "final_move"],
+        use_dictionary=["turn", "split", "final_move"],
     )
 
 
 def read_root_rows(directory):
-    rows = pq.read_table(
-        Path(directory) / "data.parquet", columns=ROOT_COLUMNS, use_threads=False
-    ).to_pylist()
+    path = Path(directory) / "data.parquet"
+    rows = pq.read_table(path, columns=ROOT_COLUMNS, use_threads=False).to_pylist()
     for row in rows:
-        if row["source"] is not None:
+        if row.get("source") is not None:
             row["source"] = json.loads(row["source"])
+        if isinstance(row.get("synthesis"), str):
+            row["synthesis"] = json.loads(row["synthesis"])
     return rows
 
 

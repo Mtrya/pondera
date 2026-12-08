@@ -26,6 +26,7 @@ from pondera.chess.domain import (
     PIECE_TO_IDX,
     SQUARE_TO_IDX,
 )
+from pondera.chess.symmetry import mirror_board_tokens
 from pondera.chess.vocabulary import (
     BOARD_PIECES,
     CASTLING,
@@ -138,12 +139,14 @@ def legal_move_indices(board: rules.Board) -> list[int]:
     return sorted(UCI_MOVE_TO_IDX[move.uci()] for move in board.legal_moves)
 
 
-def encode_board(fen: str, repetition: int = 1) -> np.ndarray:
+def encode_board(fen: str, repetition: int = 1, *, mirror: bool = False) -> np.ndarray:
     """Encode a FEN as occupied-square atoms plus self-contained metadata.
 
     The fullmove counter is not part of the vocabulary; callers keep the
     source FEN when it matters. Halfmove clocks of 100 and above and repetition
-    counts above four share their respective top atoms.
+    counts above four share their respective top atoms. When ``mirror`` is true,
+    the encoded board is rank-mirrored with colors and side-to-move swapped in
+    canonical ``a1..h8`` and ``KQkq`` order.
     """
     placement, side, castling, ep, halfmove, fullmove = fen.split()
     rows = placement.split("/")
@@ -187,15 +190,22 @@ def encode_board(fen: str, repetition: int = 1) -> np.ndarray:
     tokens.append(EN_PASSANT + (64 if ep == "-" else SQUARE_TO_IDX[ep]))
     tokens.append(HALFMOVE + min(halfmove_count, 100))
     tokens.append(REPETITION + min(repetition, 5) - 1)
-    return np.asarray(tokens, dtype=np.int16)
+    encoded = np.asarray(tokens, dtype=np.int16)
+    return mirror_board_tokens(encoded) if mirror else encoded
+
+
+def encode_root_board(fen: str, repetition: int = 1) -> np.ndarray:
+    """Encode a root position in the moving player's canonical frame."""
+    tokens = encode_board(fen, repetition)
+    return mirror_board_tokens(tokens) if tokens[-8] == SIDE + 1 else tokens
 
 
 def decode_board(tokens: Sequence[int]) -> tuple[str, int]:
     """Recover the FEN (fullmove fixed to 1) and the repetition atom.
 
     Board atoms are order-independent; duplicate square atoms and malformed
-    metadata raise. Metadata atoms are identified by their own ids, so a
-    mirrored row, whose castling atoms move between fields, still decodes.
+    metadata raise. Metadata atoms are identified by their own ids, so any
+    valid permutation of the eight metadata atoms still decodes.
     Counts above four decode as the shared top atom, five.
     """
     values = [int(value) for value in tokens]

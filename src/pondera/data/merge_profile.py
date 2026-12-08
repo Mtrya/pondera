@@ -28,6 +28,7 @@ from pondera.data.dataset import (
     open_trace_shard,
     parquet_sources,
     read_release,
+    row_presentation,
 )
 from pondera.data.trace import TRACE_GRAMMAR_VERSION
 from pondera.data.trace_encoding import (
@@ -70,7 +71,7 @@ def _load_shard(task):
         "fen",
         "root_id",
         "split",
-        "presentation",
+        "synthesis",
         "teacher_width",
         "teacher_depth",
     ]
@@ -89,7 +90,7 @@ def _load_shard(task):
                     row["root_id"],
                     " ".join(row["fen"].split()[:4]),
                     label,
-                    row["presentation"],
+                    row_presentation(row),
                     row["teacher_width"],
                     row["teacher_depth"],
                     atom_ids[index],
@@ -109,12 +110,10 @@ def load_rows(release, *, max_roots=None, workers=1, split=None):
     release = Path(release)
     manifest = read_release(release)
     if manifest:
-        for field, expected in (
-            ("grammar_version", TRACE_GRAMMAR_VERSION),
-            ("tokenizer_version", CHESS_TOKENIZER_VERSION),
-        ):
-            if manifest.get(field) != expected:
-                raise ValueError(f"Unsupported {field} in {release}")
+        if manifest.get("grammar_version") != TRACE_GRAMMAR_VERSION:
+            raise ValueError(f"Unsupported grammar_version in {release}")
+        if manifest.get("tokenizer_version") != CHESS_TOKENIZER_VERSION:
+            raise ValueError(f"Unsupported tokenizer_version in {release}")
     tasks = (
         (path, expected, str(release), split, max_roots)
         for path, expected, _ in parquet_sources(release, manifest)

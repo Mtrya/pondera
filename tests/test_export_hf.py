@@ -82,7 +82,8 @@ class ExportTests(unittest.TestCase):
 
             rows = [row for row in local if row["split"] == "train"]
             self.assertEqual(
-                {row["presentation"] for row in local}, {"zero", "full", "random"}
+                {json.loads(row["synthesis"])["presentation"] for row in local},
+                {"zero", "full", "random"},
             )
             self.assertTrue(any(row["final_value"] is None for row in rows))
             self.assertTrue(any(row["mate_distance"] is not None for row in rows))

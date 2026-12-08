@@ -11,13 +11,22 @@ from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+from tools.export_hf import export_hf
 from trace_fixtures import read_release_rows, trace_config_text
 
 from pondera.chess import _rules as rules
-from pondera.data.config import load_config, parse_recipe
+from pondera.chess.merge import MergeDictionary
+from pondera.chess.vocabulary import DEPTH, FINAL
+from pondera.data.config import (
+    ReorderConfig,
+    load_config,
+    parse_recipe,
+)
 from pondera.data.dataset import (
     load_manifest,
+    row_presentation,
     write_manifest,
+    write_trace_rows,
 )
 from pondera.data.pipeline import (
     CollectionError,
@@ -29,6 +38,7 @@ from pondera.data.pipeline import (
     verify_shard_files,
 )
 from pondera.data.roots.pool import root_id_for
+from pondera.data.tokenize import encode_dataset
 from pondera.data.trace import replay
 
 FIXTURES = Path(__file__).parent / "fixtures" / "trace_v2"
@@ -105,8 +115,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.result["shards"], 3)
         release = load_manifest(self.release / "release.json")
         self.assertEqual([shard["rows"] for shard in release["shards"]], [2, 2, 1])
-        self.assertEqual(release["format_version"], 13)
-        self.assertEqual(release["grammar_version"], 2)
+        self.assertEqual(release["format_version"], 14)
+        self.assertEqual(release["grammar_version"], 3)
         self.assertEqual(release["teacher"]["schema_version"], 3)
         self.assertEqual(
             release["search"],
@@ -130,10 +140,23 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(validation["counts"]["train"], len(CASES))
         self.assertTrue((self.release / "validation.json").exists())
 
+    def test_identity_rejects_invalid_synthesis_axis_settings(self):
+        release = load_manifest(self.release / "release.json")
+        cases = {
+            "reorder": {"probability": 2.0},
+            "refuted": {"drop_all": 0.8, "keep_all": 0.8},
+            "board": {"omit_all": None},
+        }
+        for section, override in cases.items():
+            with self.subTest(section=section):
+                tampered = json.loads(json.dumps(release))
+                tampered["synthesis"][section].update(override)
+                with self.assertRaises(ValueError):
+                    validate_release_identity(tampered)
+
     def test_hf_columns_preserve_the_shared_scalar_contract(self):
         expected = {
             "fen": pa.string(),
-            "presentation": pa.string(),
             "repetition": pa.int16(),
             "turn": pa.string(),
             "teacher_depth": pa.int16(),
@@ -142,6 +165,7 @@ class ReleaseTests(unittest.TestCase):
             "final_move": pa.string(),
             "final_value": pa.float32(),
             "mate_distance": pa.int16(),
+            "synthesis": pa.string(),
             "source": pa.string(),
         }
         for shard in load_manifest(self.release / "release.json")["shards"]:
@@ -165,7 +189,7 @@ class ReleaseTests(unittest.TestCase):
             manifest, rows, arrays = verify_shard_files(self.release, shard)
             self.assertEqual(manifest["rows"], shard["rows"])
             for row, tokens in zip(rows, arrays["trace_atom_ids"], strict=True):
-                program = replay(tokens, row["fen"], row["repetition"], teacher_width=1)
+                program = replay(tokens, row["fen"], row["repetition"])
                 self.assertEqual(row["final_move"], program.final_move)
                 root_ids.add(row["root_id"])
         self.assertEqual(root_ids, {root["root_id"] for root in self.roots})
@@ -705,7 +729,7 @@ class WideReleaseTests(unittest.TestCase):
             records = read_release_rows(base / "release")
             self.assertEqual(
                 {
-                    row["root_id"]: row["presentation"]
+                    row["root_id"]: row_presentation(row)
                     for row in (record["row"] for record in records.values())
                 },
                 {root["root_id"]: root["presentation"] for root in roots},
@@ -816,6 +840,70 @@ joint = [{width = 1, depth = 4, probability = 1.0}]
                     sidecar_for_root=provider,
                     shard_size=2,
                     workers=1,
+                )
+
+    def test_legacy_grammar_v2_release_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, roots, run, provider = build_run(directory, cases=("start_d4",))
+            release_dir = run / "release"
+            produce_shards(
+                roots, release_dir, config, sidecar_for_root=provider, workers=1
+            )
+            release_path = release_dir / "release.json"
+            manifest = load_manifest(release_path)
+            manifest["format_version"] = 13
+            manifest["grammar_version"] = 2
+            write_manifest(release_path, manifest)
+            with self.assertRaises(ValueError):
+                validate_release(release_dir, workers=1)
+            with self.assertRaises(ValueError):
+                export_hf(release_dir, run / "hf")
+            with self.assertRaises(ValueError):
+                encode_dataset(
+                    release_dir, run / "packed", MergeDictionary(()), workers=1
+                )
+
+    def test_validation_rejects_depth_only_thought_without_root_move(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, roots, run, provider = build_run(directory, cases=("start_d4",))
+            release_dir = run / "release"
+            produce_shards(
+                roots, release_dir, config, sidecar_for_root=provider, workers=1
+            )
+            shard_dir = release_dir / "shard-000000"
+            table = pq.read_table(shard_dir / "data.parquet")
+            rows = table.to_pylist()
+            for row in rows:
+                if row["source"] is not None:
+                    row["source"] = json.loads(row["source"])
+                meta = json.loads(row["synthesis"])
+                meta["presentation"] = "full"
+                row["synthesis"] = meta
+                tokens = list(row["trace_atom_ids"])
+                suffix = tokens[tokens.index(FINAL) :]
+                corrupted = [DEPTH, *suffix]
+                row["trace_atom_ids"] = corrupted
+                row["trace_atom_count"] = len(corrupted)
+            write_trace_rows(shard_dir, rows)
+            with self.assertRaises(ValueError):
+                validate_release(release_dir, workers=1)
+
+    def test_synthesis_recipe_change_blocks_mixed_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, roots, run, provider = build_run(directory, cases=("start_d4",))
+            release_dir = run / "release"
+            produce_shards(
+                roots, release_dir, config, sidecar_for_root=provider, workers=1
+            )
+            altered = replace(
+                config,
+                synthesis=replace(
+                    config.synthesis, reorder=ReorderConfig(probability=0.15)
+                ),
+            )
+            with self.assertRaises(ValueError):
+                produce_shards(
+                    roots, release_dir, altered, sidecar_for_root=provider, workers=1
                 )
 
 

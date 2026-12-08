@@ -11,6 +11,18 @@ from pondera.chess.vocabulary import CHESS_VOCAB_SIZE
 
 DEFAULT_CONFIG_PATH = Path("configs/data.toml")
 PRESENTATION_NAMES = ("zero", "full", "random")
+TRAVERSAL_MODES = (
+    "full_id",
+    "sparse_id",
+    "deepest_full",
+    "deepest_narrow",
+    "focused_rounds",
+    "focused_interleaved",
+    "focused_per_move",
+)
+FAITHFUL_MODES = tuple(
+    (name, 1.0 if name == "full_id" else 0.0) for name in sorted(TRAVERSAL_MODES)
+)
 
 
 def _integer(section, name, value, minimum=None):
@@ -67,10 +79,38 @@ def _joint_distribution(value):
     return tuple(sorted(result.items(), key=lambda item: (str(item[0][0]), item[0][1])))
 
 
+def _probability_range(section, name, value, *, strict=False):
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ValueError(f"[{section}] {name} must be a [min, max] pair")
+    low = _probability(section, f"{name}[0]", value[0])
+    high = _probability(section, f"{name}[1]", value[1])
+    if (low >= high) if strict else (low > high):
+        raise ValueError(f"[{section}] {name} interval is invalid")
+    return (low, high)
+
+
+def _int_range(section, name, value, minimum=1):
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ValueError(f"[{section}] {name} must be a [min, max] pair")
+    low = _integer(section, f"{name}[0]", value[0], minimum)
+    high = _integer(section, f"{name}[1]", value[1], low)
+    return (low, high)
+
+
 def _presentation_key(value):
     if value not in PRESENTATION_NAMES:
         raise ValueError(f"presentation must be one of {PRESENTATION_NAMES}")
     return value
+
+
+def _traversal_mode_key(value):
+    if value not in TRAVERSAL_MODES:
+        raise ValueError(f"traversal mode must be one of {TRAVERSAL_MODES}")
+    return value
+
+
+def parse_traversal_modes(values):
+    return _distribution("synthesis.traversal", "modes", values, _traversal_mode_key)
 
 
 @dataclass(frozen=True)
@@ -107,12 +147,67 @@ class SearchConfig:
 
 
 @dataclass(frozen=True)
+class TraversalConfig:
+    modes: tuple = FAITHFUL_MODES
+    sparse_extra_rounds: tuple[int, int] = (1, 3)
+    narrow_candidates: tuple[int, int] = (2, 4)
+    focused_candidates: tuple[int, int] = (2, 3)
+    focused_rounds: tuple[int, int] = (2, 3)
+
+    def as_dict(self):
+        return {
+            "modes": dict(self.modes),
+            "sparse_extra_rounds": list(self.sparse_extra_rounds),
+            "narrow_candidates": list(self.narrow_candidates),
+            "focused_candidates": list(self.focused_candidates),
+            "focused_rounds": list(self.focused_rounds),
+        }
+
+
+@dataclass(frozen=True)
+class ReorderConfig:
+    probability: float = 0.0
+
+    def as_dict(self):
+        return {"probability": self.probability}
+
+
+@dataclass(frozen=True)
+class RefutedConfig:
+    drop_all: float = 0.0
+    keep_all: float = 1.0
+    partial_keep_range: tuple[float, float] = (0.2, 0.8)
+
+    def as_dict(self):
+        return {
+            "drop_all": self.drop_all,
+            "keep_all": self.keep_all,
+            "partial_keep_range": list(self.partial_keep_range),
+        }
+
+
+@dataclass(frozen=True)
+class BoardConfig:
+    omit_all: float = 0.0
+    descent_hazard: float = 0.15
+    frontier_p: float = 0.5
+
+    def as_dict(self):
+        return {
+            "omit_all": self.omit_all,
+            "descent_hazard": self.descent_hazard,
+            "frontier_p": self.frontier_p,
+        }
+
+
+@dataclass(frozen=True)
 class SynthesisConfig:
     claim_draw: bool
-    board_descent_hazard: float
-    board_frontier_p: float
-    random_min_fraction: float
-    random_max_fraction: float
+    random_cut_range: tuple[float, float]
+    traversal: TraversalConfig = TraversalConfig()
+    reorder: ReorderConfig = ReorderConfig()
+    refuted: RefutedConfig = RefutedConfig()
+    board: BoardConfig = BoardConfig()
 
 
 @dataclass(frozen=True)
@@ -176,10 +271,7 @@ class DataConfig:
         }
 
     def board_dict(self):
-        return {
-            "board_descent_hazard": self.synthesis.board_descent_hazard,
-            "board_frontier_p": self.synthesis.board_frontier_p,
-        }
+        return self.synthesis.board.as_dict()
 
     def presentation_dict(self):
         probabilities = dict(self.sampling.presentations)
@@ -188,14 +280,16 @@ class DataConfig:
             "full": probabilities.get("full", 0.0),
             "random": probabilities.get("random", 0.0),
             "last_root": 0.0,
-            "random_min_fraction": self.synthesis.random_min_fraction,
-            "random_max_fraction": self.synthesis.random_max_fraction,
+            "random_cut_range": list(self.synthesis.random_cut_range),
         }
 
     def synthesis_dict(self):
         return {
-            "confirmatory_repetition": "faithful",
             "claim_draw": self.synthesis.claim_draw,
+            "traversal": self.synthesis.traversal.as_dict(),
+            "reorder": self.synthesis.reorder.as_dict(),
+            "refuted": self.synthesis.refuted.as_dict(),
+            "board": self.synthesis.board.as_dict(),
         }
 
 
@@ -344,11 +438,12 @@ def load_config(path=DEFAULT_CONFIG_PATH):
         "synthesis",
         {
             "claim_draw",
-            "board_descent_hazard",
-            "board_frontier_p",
             "presentations",
-            "random_min_fraction",
-            "random_max_fraction",
+            "random_cut_range",
+            "traversal",
+            "reorder",
+            "refuted",
+            "board",
         },
     )
     if not isinstance(synthesis["claim_draw"], bool):
@@ -356,22 +451,97 @@ def load_config(path=DEFAULT_CONFIG_PATH):
     presentations = _distribution(
         "synthesis", "presentations", synthesis["presentations"], _presentation_key
     )
-    minimum = _probability(
-        "synthesis", "random_min_fraction", synthesis["random_min_fraction"]
+    random_cut_range = _probability_range(
+        "synthesis", "random_cut_range", synthesis["random_cut_range"], strict=True
     )
-    maximum = _probability(
-        "synthesis", "random_max_fraction", synthesis["random_max_fraction"]
+
+    traversal_raw = _table(
+        synthesis["traversal"],
+        "synthesis.traversal",
+        {
+            "modes",
+            "sparse_extra_rounds",
+            "narrow_candidates",
+            "focused_candidates",
+            "focused_rounds",
+        },
     )
-    if minimum >= maximum:
-        raise ValueError("[synthesis] random cut interval must be nonempty")
-    synthesis = SynthesisConfig(
-        synthesis["claim_draw"],
-        _probability(
-            "synthesis", "board_descent_hazard", synthesis["board_descent_hazard"]
+    traversal = TraversalConfig(
+        modes=parse_traversal_modes(traversal_raw["modes"]),
+        sparse_extra_rounds=_int_range(
+            "synthesis.traversal",
+            "sparse_extra_rounds",
+            traversal_raw["sparse_extra_rounds"],
+            1,
         ),
-        _probability("synthesis", "board_frontier_p", synthesis["board_frontier_p"]),
-        minimum,
-        maximum,
+        narrow_candidates=_int_range(
+            "synthesis.traversal",
+            "narrow_candidates",
+            traversal_raw["narrow_candidates"],
+            2,
+        ),
+        focused_candidates=_int_range(
+            "synthesis.traversal",
+            "focused_candidates",
+            traversal_raw["focused_candidates"],
+            2,
+        ),
+        focused_rounds=_int_range(
+            "synthesis.traversal",
+            "focused_rounds",
+            traversal_raw["focused_rounds"],
+            2,
+        ),
+    )
+
+    reorder_raw = _table(synthesis["reorder"], "synthesis.reorder", {"probability"})
+    reorder = ReorderConfig(
+        probability=_probability(
+            "synthesis.reorder", "probability", reorder_raw["probability"]
+        )
+    )
+
+    refuted_raw = _table(
+        synthesis["refuted"],
+        "synthesis.refuted",
+        {"drop_all", "keep_all", "partial_keep_range"},
+    )
+    drop_all = _probability("synthesis.refuted", "drop_all", refuted_raw["drop_all"])
+    keep_all = _probability("synthesis.refuted", "keep_all", refuted_raw["keep_all"])
+    if drop_all + keep_all > 1.0 + 1e-9:
+        raise ValueError("[synthesis.refuted] drop_all + keep_all must not exceed 1")
+    refuted = RefutedConfig(
+        drop_all=drop_all,
+        keep_all=keep_all,
+        partial_keep_range=_probability_range(
+            "synthesis.refuted",
+            "partial_keep_range",
+            refuted_raw["partial_keep_range"],
+        ),
+    )
+
+    board_raw = _table(
+        synthesis["board"],
+        "synthesis.board",
+        {"omit_all", "descent_hazard", "frontier_p"},
+    )
+    board = BoardConfig(
+        omit_all=_probability("synthesis.board", "omit_all", board_raw["omit_all"]),
+        descent_hazard=_probability(
+            "synthesis.board", "descent_hazard", board_raw["descent_hazard"]
+        ),
+        frontier_p=_probability(
+            "synthesis.board", "frontier_p", board_raw["frontier_p"]
+        ),
+    )
+
+    synthesis = SynthesisConfig(
+        claim_draw=synthesis["claim_draw"],
+        random_cut_range=random_cut_range,
+        traversal=traversal,
+        reorder=reorder,
+        refuted=refuted,
+        board=board,
     )
 
     release = _table(

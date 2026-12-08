@@ -16,7 +16,7 @@ from uuid import uuid4
 
 import numpy as np
 
-from pondera.chess.codec import encode_board
+from pondera.chess.codec import encode_root_board
 from pondera.chess.merge import MergeDictionary
 from pondera.chess.vocabulary import CHESS_TOKENIZER_VERSION, CHESS_VOCAB_SIZE
 from pondera.data.dataset import (
@@ -25,6 +25,7 @@ from pondera.data.dataset import (
     open_trace_shard,
     parquet_sources,
     read_release,
+    row_presentation,
     write_manifest,
 )
 from pondera.data.packing import PACKED_FORMAT_VERSION, PRESENTATION_CODES, SPLIT_CODES
@@ -38,11 +39,15 @@ from pondera.data.trace_encoding import (
 CHECKPOINT_SHARDS = 64
 
 
-def merge_and_encode(source, output, config, *, max_document_tokens=131_072):
+def merge_and_encode(
+    source, output, config, *, max_document_tokens=131_072, dictionary=None
+):
     """Fit the configured total vocabulary size, then encode the complete dataset.
 
     Corpus sampling and optional holdout affect vocabulary fitting only.
     The output keeps all source rows and their training split membership.
+    A supplied dictionary skips the fit and is validated against the flat
+    composite-token contract before encoding.
     """
     from pondera.data.merge_profile import peak_rss_bytes, render_report
 
@@ -70,9 +75,13 @@ def merge_and_encode(source, output, config, *, max_document_tokens=131_072):
         _sync_directory(profile)
 
     with _encoding_lock(output):
-        document, dictionary = _fitted_dictionary(
-            checkpoint_path(output), source, config.vocab_size, settings, options
-        )
+        if dictionary is None:
+            document, dictionary = _fitted_dictionary(
+                checkpoint_path(output), source, config.vocab_size, settings, options
+            )
+        else:
+            validate_trace_dictionary(dictionary)
+            write_profile = None
         summary = _encode_dataset(
             source,
             output,
@@ -83,6 +92,20 @@ def merge_and_encode(source, output, config, *, max_document_tokens=131_072):
             write_profile,
         )
     return {**summary, "workflow_seconds": time.monotonic() - started}
+
+
+def load_dictionary(path):
+    """Read a fitted dictionary (a fit checkpoint or saved copy) for reuse."""
+    record = json.loads(Path(path).read_text(encoding="utf-8"))
+    entries = record.get("entries") if isinstance(record, dict) else None
+    if not isinstance(entries, list) or not all(
+        isinstance(entry, list) and all(type(value) is int for value in entry)
+        for entry in entries
+    ):
+        raise ValueError(f"Dictionary file has no integer merge entries: {path}")
+    dictionary = MergeDictionary([tuple(entry) for entry in entries])
+    validate_trace_dictionary(dictionary)
+    return dictionary
 
 
 def checkpoint_path(output):
@@ -146,7 +169,7 @@ def _fitted_dictionary(checkpoint, source, vocab_size, settings, options):
 
 
 def _encode_shard(encoder, path, expected_rows, batch_size, pending_path):
-    columns = ["fen", "repetition", "presentation", "split"]
+    columns = ["fen", "repetition", "synthesis", "split"]
     offsets, splits, presentations = [0], [], []
     base_atoms = trace_tokens = 0
     with (
@@ -159,12 +182,12 @@ def _encode_shard(encoder, path, expected_rows, batch_size, pending_path):
                 if label not in SPLIT_CODES:
                     raise ValueError(f"Unknown dataset split in {path}: {label}")
                 trace = encoder.encode(atoms)
-                board = encode_board(row["fen"], row["repetition"])
+                board = encode_root_board(row["fen"], row["repetition"])
                 stream.write(board.astype(np.uint16).tobytes())
                 stream.write(trace.astype(np.uint16).tobytes())
                 offsets.append(offsets[-1] + len(board) + len(trace))
                 splits.append(SPLIT_CODES[label])
-                presentations.append(PRESENTATION_CODES[row["presentation"]])
+                presentations.append(PRESENTATION_CODES[row_presentation(row)])
                 base_atoms += len(atoms)
                 trace_tokens += len(trace)
         if len(splits) != file.metadata.num_rows:
@@ -257,13 +280,12 @@ def _encode_dataset(
         raise ValueError("The uint16 layout needs vocabulary size below 65536")
     source = Path(source)
     manifest = read_release(source)
+    grammar_version = TRACE_GRAMMAR_VERSION
     if manifest:
-        for field, expected in (
-            ("grammar_version", TRACE_GRAMMAR_VERSION),
-            ("tokenizer_version", CHESS_TOKENIZER_VERSION),
-        ):
-            if manifest.get(field) != expected:
-                raise ValueError(f"Unsupported {field} in {source}")
+        if manifest.get("grammar_version") != TRACE_GRAMMAR_VERSION:
+            raise ValueError(f"Unsupported grammar_version in {source}")
+        if manifest.get("tokenizer_version") != CHESS_TOKENIZER_VERSION:
+            raise ValueError(f"Unsupported tokenizer_version in {source}")
     started = time.monotonic()
     workspace = output.with_name(f".{output.name}.encoding")
     dataset = workspace / "packed"
@@ -272,7 +294,7 @@ def _encode_dataset(
     identity = {
         "format_version": PACKED_FORMAT_VERSION,
         "source": _source_key(source, manifest, sources),
-        "grammar_version": TRACE_GRAMMAR_VERSION,
+        "grammar_version": grammar_version,
         "tokenizer_version": CHESS_TOKENIZER_VERSION,
         "merge_boundaries": MERGE_BOUNDARIES,
         "merge_entries": [list(entry) for entry in dictionary.entries],

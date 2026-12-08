@@ -20,7 +20,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from pondera.chess import _rules as rules
-from pondera.chess.codec import encode_board
+from pondera.chess.codec import encode_root_board
 from pondera.chess.merge import decode
 from pondera.chess.symmetry import reflect_uci
 from pondera.chess.tracker import repetition_count
@@ -97,9 +97,9 @@ def _prepare_puzzle(row, ordinal):
             raise ValueError(
                 f"Probe puzzle {ordinal} has no legal moves at ply {index}"
             )
-        tokens = tuple(encode_board(turn_fen, repetition_count(board)).tolist()) + (
-            FINAL,
-        )
+        tokens = tuple(
+            encode_root_board(turn_fen, repetition_count(board)).tolist()
+        ) + (FINAL,)
         turns.append(
             SolverTurn(
                 tokens=tokens,

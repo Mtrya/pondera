@@ -16,7 +16,7 @@ import pyarrow.parquet as pq
 from tools.export_hf import export_hf
 from trace_fixtures import trace_config_text
 
-from pondera.chess.codec import encode_board
+from pondera.chess.codec import encode_root_board
 from pondera.chess.merge import MergeDictionary, decode
 from pondera.chess.vocabulary import CHESS_VOCAB_SIZE
 from pondera.data.config import load_config
@@ -349,7 +349,7 @@ class PuzzleTests(unittest.TestCase):
             self.assertEqual(source["repo_id"], "Lichess/chess-puzzles")
             self.assertEqual(
                 decode(documents.document(index), dictionary).tolist(),
-                encode_board(row["fen"], row["repetition"]).tolist()
+                encode_root_board(row["fen"], row["repetition"]).tolist()
                 + row["trace_atom_ids"],
             )
 

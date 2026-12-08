@@ -43,14 +43,18 @@ from pondera.chess.vocabulary import (
     PAD,
     VALUE,
 )
-from pondera.data.config import PRESENTATION_NAMES, parse_recipe
+from pondera.data.config import (
+    PRESENTATION_NAMES,
+    parse_recipe,
+    parse_traversal_modes,
+)
 from pondera.data.dataset import (
     DATA_FORMAT_VERSION,
-    READABLE_DATA_FORMATS,
     load_manifest,
     load_trace_arrays,
     read_release,
     read_root_rows,
+    row_presentation,
     validate_trace_arrays,
     write_manifest,
     write_trace_rows,
@@ -66,6 +70,7 @@ from pondera.data.trace import (
     decode_sidecar,
     parse_sidecar,
     replay,
+    sample_traversal_mode,
     validate_root,
 )
 from pondera.uci_process import UciProcess
@@ -104,6 +109,10 @@ class EngineTimeoutError(CollectionError):
     """The engine exceeded the per-root deadline; the root is dropped."""
 
 
+class SidecarLimitError(CollectionError):
+    """The engine sidecar exceeds the decodable size; the root is dropped."""
+
+
 class EngineStartupError(CollectionError):
     """The worker cannot start an engine; no root attempt was made."""
 
@@ -114,6 +123,11 @@ class EngineStartupError(CollectionError):
 # from burning one retry budget on every remaining root.
 MAX_ROOT_ATTEMPTS = 3
 MAX_RUN_FAILURES = 64
+
+# A sidecar must decode inside one worker's memory budget. A search tree
+# beyond it (e.g. a sparse endgame explored to full depth) is dropped like a
+# timeout instead of killing the worker that decodes it.
+MAX_SIDECAR_BYTES = 2**30
 
 
 def _root_teacher(root):
@@ -243,7 +257,7 @@ def _write_shard(directory, records, presentations, dropped):
                 {
                     **{name: root[name] for name in ROOT_ROW_FIELDS if name in root},
                     "root_id": root["root_id"],
-                    "presentation": presentation,
+                    "synthesis": row.synthesis,
                     "teacher_width": synthesized.teacher_width,
                     "teacher_depth": synthesized.depth,
                     "trace_text": row.trace_text,
@@ -274,7 +288,7 @@ def _recover_shard(output, index, group):
     roots = [root for root in group if root["root_id"] not in drop_ids]
     published = {"path": final.name, "rows": manifest["rows"]}
     _, rows = _read_shard_metadata(output, published)
-    if [(row["root_id"], row["presentation"]) for row in rows] != [
+    if [(row["root_id"], row_presentation(row)) for row in rows] != [
         (root["root_id"], root["presentation"]) for root in roots
     ]:
         raise ValueError(f"Shard has different roots: {final}")
@@ -461,10 +475,10 @@ def _cached_or_capped(cache, index, root):
     return None, None, cache.dropped(index, root) is not None
 
 
-def _note_dropped(cache, index, root):
-    cache.record_dropped(index, root, "engine timed out")
+def _note_dropped(cache, index, root, reason="engine timed out"):
+    cache.record_dropped(index, root, reason)
     print(
-        f"shard {index:06d} root {root['root_id']}: dropped after engine timeout",
+        f"shard {index:06d} root {root['root_id']}: dropped: {reason}",
         flush=True,
     )
 
@@ -496,18 +510,22 @@ def _release_metadata(identity):
 
 FINAL_SUFFIX_OPS = frozenset({"final", "final_evaluate", "final_pv", "end"})
 SEARCH_FIELDS = frozenset({"hash_mb", "timeout_seconds", "syzygy_probe_limit"})
-BOARD_FIELDS = frozenset({"board_descent_hazard", "board_frontier_p"})
+BOARD_FIELDS = frozenset({"omit_all", "descent_hazard", "frontier_p"})
 PRESENTATION_FIELDS = frozenset(
+    {"zero", "full", "random", "last_root", "random_cut_range"}
+)
+SYNTHESIS_FIELDS = frozenset({"claim_draw", "traversal", "reorder", "refuted", "board"})
+TRAVERSAL_FIELDS = frozenset(
     {
-        "zero",
-        "full",
-        "random",
-        "last_root",
-        "random_min_fraction",
-        "random_max_fraction",
+        "modes",
+        "sparse_extra_rounds",
+        "narrow_candidates",
+        "focused_candidates",
+        "focused_rounds",
     }
 )
-SYNTHESIS_FIELDS = frozenset({"confirmatory_repetition", "claim_draw"})
+REORDER_FIELDS = frozenset({"probability"})
+REFUTED_FIELDS = frozenset({"drop_all", "keep_all", "partial_keep_range"})
 TEACHER_FIELDS = frozenset({"schema_version", "value_mate", "max_ply"})
 
 
@@ -523,6 +541,22 @@ def _is_probability(value):
         and not isinstance(value, bool)
         and 0.0 <= float(value) <= 1.0
     )
+
+
+def _is_probability_range(value, *, strict=False):
+    if not isinstance(value, list) or len(value) != 2:
+        return False
+    low, high = value
+    if not (_is_probability(low) and _is_probability(high)):
+        return False
+    return float(low) < float(high) if strict else float(low) <= float(high)
+
+
+def _is_int_range(value, minimum=1):
+    if not isinstance(value, list) or len(value) != 2:
+        return False
+    low, high = value
+    return _is_int(low, minimum) and _is_int(high, low)
 
 
 def _release_identity_contract(release, root_count):
@@ -569,7 +603,7 @@ def _release_identity_contract(release, root_count):
     board = metadata["board"]
     if not isinstance(board, dict) or set(board) != BOARD_FIELDS:
         raise ValueError("Release BOARD identity is incomplete")
-    if not all(_is_probability(board[name]) for name in BOARD_FIELDS):
+    if not all(_is_probability(value) for value in board.values()):
         raise ValueError("Release BOARD probabilities are invalid")
 
     presentation = metadata["presentation"]
@@ -585,20 +619,49 @@ def _release_identity_contract(release, root_count):
         for name in PRESENTATION_NAMES
     ):
         raise ValueError("Release presentation fractions differ from the recipe")
-    if not (
-        _is_probability(presentation["random_min_fraction"])
-        and _is_probability(presentation["random_max_fraction"])
-        and presentation["random_min_fraction"] < presentation["random_max_fraction"]
-    ):
+    if not _is_probability_range(presentation["random_cut_range"], strict=True):
         raise ValueError("Release random cut interval is invalid")
 
     synthesis = metadata["synthesis"]
     if not isinstance(synthesis, dict) or set(synthesis) != SYNTHESIS_FIELDS:
         raise ValueError("Release synthesis identity is incomplete")
-    if synthesis["confirmatory_repetition"] != "faithful":
-        raise ValueError("Release confirmatory repetitions are not faithful")
     if not isinstance(synthesis["claim_draw"], bool):
         raise ValueError("Release draw claim setting is invalid")
+    traversal = synthesis["traversal"]
+    if not isinstance(traversal, dict) or set(traversal) != TRAVERSAL_FIELDS:
+        raise ValueError("Release synthesis traversal identity is incomplete")
+    parse_traversal_modes(traversal["modes"])
+    if (
+        not _is_int_range(traversal["sparse_extra_rounds"], 1)
+        or not _is_int_range(traversal["narrow_candidates"], 2)
+        or not _is_int_range(traversal["focused_candidates"], 2)
+        or not _is_int_range(traversal["focused_rounds"], 2)
+    ):
+        raise ValueError("Release synthesis traversal ranges are invalid")
+    reorder = synthesis["reorder"]
+    if (
+        not isinstance(reorder, dict)
+        or set(reorder) != REORDER_FIELDS
+        or not _is_probability(reorder["probability"])
+    ):
+        raise ValueError("Release synthesis reorder identity is invalid")
+    refuted = synthesis["refuted"]
+    if (
+        not isinstance(refuted, dict)
+        or set(refuted) != REFUTED_FIELDS
+        or not _is_probability(refuted["drop_all"])
+        or not _is_probability(refuted["keep_all"])
+        or float(refuted["drop_all"]) + float(refuted["keep_all"]) > 1.0 + 1e-9
+        or not _is_probability_range(refuted["partial_keep_range"])
+    ):
+        raise ValueError("Release synthesis refuted identity is invalid")
+    syn_board = synthesis["board"]
+    if (
+        not isinstance(syn_board, dict)
+        or set(syn_board) != BOARD_FIELDS
+        or not all(_is_probability(value) for value in syn_board.values())
+    ):
+        raise ValueError("Release synthesis board identity is invalid")
 
     root_selection = metadata["root_selection"]
     if (
@@ -648,6 +711,8 @@ def _validate_shard_rows(
     shard,
     presentations,
     recipe,
+    traversal_modes,
+    focused_rounds_max,
     seed,
     expected_roots=None,
 ):
@@ -662,7 +727,7 @@ def _validate_shard_rows(
     presentations_seen = Counter()
     for index, row in enumerate(rows):
         root_id = row.get("root_id")
-        presentation = row.get("presentation")
+        presentation = row_presentation(row)
         if (
             not isinstance(root_id, str)
             or presentation not in presentations
@@ -700,7 +765,6 @@ def _validate_shard_rows(
                     )
         if board.turn != (row["turn"] == "white"):
             raise ValueError(f"Root turn disagrees with FEN: {root_id}")
-        effective_width = min(teacher_width, legal_width)
         max_teacher_width = max(max_teacher_width, teacher_width)
         repetition = row["repetition"]
         if not _is_int(repetition, 1) or repetition > 4:
@@ -711,7 +775,6 @@ def _validate_shard_rows(
             tokens,
             row["fen"],
             repetition,
-            teacher_width=effective_width,
         )
         max_trace = max(max_trace, length)
 
@@ -726,13 +789,99 @@ def _validate_shard_rows(
             and board.halfmove_clock < 100
         ):
             raise ValueError(f"Draw claim is not justified: {root_id}")
-        if presentation == "zero" and final_index:
-            raise ValueError(f"Zero presentation contains thought: {root_id}")
-        narrated_rounds = sum(step.operation == "depth" for step in program.steps)
-        if narrated_rounds > depth or (
-            presentation == "full" and narrated_rounds != depth
-        ):
-            raise ValueError(f"Trace rounds differ from the requested depth: {root_id}")
+        if presentation == "zero":
+            if final_index:
+                raise ValueError(f"Zero presentation contains thought: {root_id}")
+            if "synthesis" in row and row["synthesis"] != {"presentation": "zero"}:
+                raise ValueError(f"Zero row synthesis metadata is invalid: {root_id}")
+        else:
+            thought_steps = [step for step in program.steps if step.start < final_index]
+            if not thought_steps or not any(
+                step.operation == "move" and len(step.path) == 1
+                for step in thought_steps
+            ):
+                raise ValueError(f"Nonzero presentation has no root move: {root_id}")
+            narrated_rounds = sum(step.operation == "depth" for step in thought_steps)
+            if narrated_rounds > depth:
+                raise ValueError(f"Trace rounds exceed the requested depth: {root_id}")
+            mode = sample_traversal_mode(traversal_modes, seed, root_id)
+            if "synthesis" in row:
+                meta = row["synthesis"]
+                if (
+                    not isinstance(meta, dict)
+                    or meta.get("presentation") != presentation
+                    or not {"traversal", "reorder", "refuted", "board"} <= meta.keys()
+                ):
+                    raise ValueError(
+                        f"Nonzero row synthesis metadata is invalid: {root_id}"
+                    )
+                if meta["board"]["count"] != sum(
+                    step.operation == "board" for step in thought_steps
+                ):
+                    raise ValueError(
+                        f"Row synthesis board count disagrees with trace: {root_id}"
+                    )
+                if meta["refuted"]["kept"] != sum(
+                    step.operation == "refuted" for step in thought_steps
+                ):
+                    raise ValueError(
+                        f"Row synthesis refuted count disagrees with trace: {root_id}"
+                    )
+                if meta["traversal"]["root_candidates"] != len(
+                    {
+                        step.path[0]
+                        for step in thought_steps
+                        if step.operation == "evaluate" and len(step.path) == 1
+                    }
+                ):
+                    raise ValueError(
+                        f"Row synthesis root_candidates disagrees with trace: {root_id}"
+                    )
+                if meta["traversal"]["depth_markers"] != (narrated_rounds > 0):
+                    raise ValueError(
+                        f"Row synthesis depth_markers disagrees with trace: {root_id}"
+                    )
+            if presentation == "full":
+                last_thought = thought_steps[-1]
+                if last_thought.operation != "evaluate" or last_thought.path != ():
+                    raise ValueError(
+                        f"Complete thought does not end with a root evaluation: {root_id}"
+                    )
+                if mode == "full_id":
+                    if (
+                        narrated_rounds != depth
+                        or thought_steps[0].operation != "depth"
+                    ):
+                        raise ValueError(
+                            f"Trace rounds differ from the requested depth: {root_id}"
+                        )
+                elif mode == "sparse_id":
+                    expected_max = depth if depth <= 3 else depth - 1
+                    if (
+                        thought_steps[0].operation != "depth"
+                        or not 1 <= narrated_rounds <= expected_max
+                    ):
+                        raise ValueError(
+                            f"Sparse trace rounds are out of range: {root_id}"
+                        )
+                elif mode in {
+                    "deepest_full",
+                    "deepest_narrow",
+                    "focused_interleaved",
+                    "focused_per_move",
+                }:
+                    if narrated_rounds != 0 or thought_steps[0].operation != "move":
+                        raise ValueError(
+                            f"Direct trace contains unexpected DEPTH: {root_id}"
+                        )
+                elif mode == "focused_rounds":
+                    max_rounds = 0 if depth == 1 else min(focused_rounds_max, depth)
+                    if narrated_rounds > max_rounds or (
+                        depth > 1 and thought_steps[0].operation != "depth"
+                    ):
+                        raise ValueError(
+                            f"Focused trace rounds are out of range: {root_id}"
+                        )
         mate_distance = None
         mate_index = final_index + 3
         if mate_index < len(tokens) and MATE_WIN <= int(tokens[mate_index]) < PAD:
@@ -814,19 +963,18 @@ def validate_release(directory, roots=None, workers=8):
         ):
             raise ValueError("Release dropped entries are invalid")
         dropped_ids.add(entry["root_id"])
-    if release.get("format_version") not in READABLE_DATA_FORMATS:
+    if release.get("format_version") != DATA_FORMAT_VERSION:
         raise ValueError("Release format version is unsupported")
-    expected_metadata = {
-        "grammar_version": TRACE_GRAMMAR_VERSION,
-        "tokenizer_version": CHESS_TOKENIZER_VERSION,
-    }
-    for key, value in expected_metadata.items():
-        if release.get(key) != value:
-            raise ValueError(f"Release metadata {key} is unsupported")
+    if release.get("grammar_version") != TRACE_GRAMMAR_VERSION:
+        raise ValueError("Release metadata grammar_version is unsupported")
+    if release.get("tokenizer_version") != CHESS_TOKENIZER_VERSION:
+        raise ValueError("Release metadata tokenizer_version is unsupported")
     complete = sum(shard["rows"] for shard in release["shards"])
     metadata = validate_release_identity(release)
     teacher = metadata["teacher"]
     recipe = parse_recipe(metadata["recipe"])
+    traversal_modes = parse_traversal_modes(metadata["synthesis"]["traversal"]["modes"])
+    focused_rounds_max = metadata["synthesis"]["traversal"]["focused_rounds"][1]
     seed = metadata["root_selection"]["seed"]
     presentations = tuple(name for name, _ in recipe.presentations)
     expected = None
@@ -846,6 +994,8 @@ def validate_release(directory, roots=None, workers=8):
     context = (
         presentations,
         recipe,
+        traversal_modes,
+        focused_rounds_max,
         seed,
         expected,
     )
@@ -939,6 +1089,11 @@ def _engine_sidecar(engine, root):
             raise CollectionError(f"{error} for root {root['root_id']}") from error
         if not trace_path.is_file():
             raise CollectionError(f"Engine wrote no sidecar for root {root['root_id']}")
+        if (size := trace_path.stat().st_size) > MAX_SIDECAR_BYTES:
+            raise SidecarLimitError(
+                f"Engine sidecar for root {root['root_id']} is {size} bytes"
+                f" and exceeds the {MAX_SIDECAR_BYTES}-byte decode budget"
+            )
         with trace_path.open("rb") as handle:
             try:
                 sidecar = decode_sidecar(handle)
@@ -1128,8 +1283,10 @@ def _synthesize_groups(
                         record = _collect_root(
                             root, config, engine, engine_name, teacher, provider
                         )
-                    except EngineTimeoutError:
-                        _note_dropped(cache, index, root)
+                    except (EngineTimeoutError, SidecarLimitError) as error:
+                        _note_dropped(
+                            cache, index, root, str(error) or "engine timed out"
+                        )
                         if engine is not None:
                             engine.close(force=True)
                             engine = None
@@ -1230,8 +1387,8 @@ def _synthesize_groups(
                     future.result()
                 except EngineStartupError:
                     raise
-                except EngineTimeoutError:
-                    _note_dropped(cache, index, root)
+                except (EngineTimeoutError, SidecarLimitError) as error:
+                    _note_dropped(cache, index, root, str(error) or "engine timed out")
                 except CollectionError as error:
                     failures[position] = _note_failure(cache, run, index, root, error)
                 finished(index)

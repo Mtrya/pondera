@@ -11,7 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from test_release import CASES, build_run
 
-from pondera.chess.codec import decode_board, encode_board
+from pondera.chess.codec import decode_board, encode_board, encode_root_board
 from pondera.chess.merge import MergeDictionary
 from pondera.data.dataset import (
     TRACE_SCHEMA,
@@ -21,6 +21,7 @@ from pondera.data.dataset import (
 )
 from pondera.data.packing import (
     IGNORE_INDEX,
+    PACKED_FORMAT_VERSION,
     PackedDocuments,
     assemble_batch,
     pack_batches,
@@ -59,7 +60,11 @@ class PackPlanTests(unittest.TestCase):
             np.zeros(4, np.uint8).tofile(root / "split.u8")
             np.zeros(4, np.uint8).tofile(root / "presentation.u8")
             write_manifest(
-                root / "packing.json", {"format_version": 3, "max_document_tokens": 10}
+                root / "packing.json",
+                {
+                    "format_version": PACKED_FORMAT_VERSION,
+                    "max_document_tokens": 10,
+                },
             )
             documents = PackedDocuments(root)
             indices = np.arange(4)
@@ -114,7 +119,10 @@ class PackingTests(unittest.TestCase):
         ]
         self.expected = [
             np.concatenate(
-                [encode_board(row["fen"], row["repetition"]), row["trace_atom_ids"]]
+                [
+                    encode_root_board(row["fen"], row["repetition"]),
+                    row["trace_atom_ids"],
+                ]
             )
             for row in self.rows
         ]
@@ -128,7 +136,7 @@ class PackingTests(unittest.TestCase):
         self.assertEqual(len(packed), len(self.rows))
         for index, (row, expected) in enumerate(zip(self.rows, self.expected)):
             np.testing.assert_array_equal(packed.document(index), expected)
-            board = encode_board(row["fen"], row["repetition"])
+            board = encode_root_board(row["fen"], row["repetition"])
             fen, repetition = decode_board(packed.document(index)[: len(board)])
             np.testing.assert_array_equal(encode_board(fen, repetition), board)
         self.assertEqual(

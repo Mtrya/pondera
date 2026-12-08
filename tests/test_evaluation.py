@@ -10,6 +10,7 @@ import torch
 
 from pondera.chess import _rules as rules
 from pondera.chess.vocabulary import CHESS_VOCAB_SIZE
+from pondera.data.trace import TRACE_GRAMMAR_VERSION
 from pondera.evaluation.match import parse_result, run_match
 from pondera.models import PonderaModel
 
@@ -32,6 +33,10 @@ def save_model(path):
             "arch": "pondera",
             "model_config": config,
             "model_state_dict": model.state_dict(),
+            "tokenizer_identity": {
+                "grammar_version": TRACE_GRAMMAR_VERSION,
+                "merge_entries": [],
+            },
         },
         path,
     )

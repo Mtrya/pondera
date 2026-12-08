@@ -15,7 +15,9 @@ from trace_fixtures import trace_config_text as config_text
 
 from pondera.chess import _rules as rules
 from pondera.data.config import load_config, parse_recipe
+from pondera.data.dataset import read_release
 from pondera.data.pipeline import (
+    MAX_SIDECAR_BYTES,
     CollectionError,
     EngineStartupError,
     EngineTimeoutError,
@@ -309,6 +311,14 @@ for raw in sys.stdin:
                 Path(trace).write_text("\\n".join(json.dumps(event) for event in events) + "\\n")
                 send("bestmove " + case["bestmove"])
                 continue
+            if fault == "giant":
+                with open(trace, "wb") as handle:
+                    handle.write(Path(case["sidecar"]).read_bytes())
+                    # A sparse tail beyond the decode budget: st_size reports
+                    # the overflow without materializing the bytes.
+                    handle.truncate(manifest["giant_bytes"])
+                send("bestmove " + case["bestmove"])
+                continue
             send("bestmove")
             sys.exit(1)
         Path(trace).write_text(
@@ -409,6 +419,26 @@ class EngineFailureIntegrationTests(unittest.TestCase):
                 self.assertEqual(
                     sorted(searches.values()), [1] * (len(roots) - 1) + [2]
                 )
+
+    def test_an_oversized_sidecar_is_dropped_without_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, roots, searches = self.run_engine(
+                directory,
+                {"fault": "giant", "giant_bytes": MAX_SIDECAR_BYTES + 1},
+            )
+            self.assertEqual(result["roots"], len(roots) - 1)
+            self.assertEqual(result["dropped"], 1)
+            release = read_release(Path(directory) / "release")
+            dropped_ids = {entry["root_id"] for entry in release["dropped"]}
+            root_ids = {root["root_id"] for root in roots}
+            self.assertEqual(len(dropped_ids), 1)
+            self.assertTrue(dropped_ids <= root_ids)
+            self.assertTrue(
+                validate_release(Path(directory) / "release", roots, workers=1)["ok"]
+            )
+            # A drop, unlike a failure, is permanent: the oversized root was
+            # searched exactly once and never retried.
+            self.assertEqual(sorted(searches.values()), [1] * len(roots))
 
     def test_a_fully_cached_shard_does_not_block_the_search_queue(self):
         with tempfile.TemporaryDirectory() as directory:
