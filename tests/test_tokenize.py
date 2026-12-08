@@ -348,9 +348,13 @@ class TokenizeTests(unittest.TestCase):
         )
 
         malformed = self.root / "malformed.json"
-        malformed.write_text(json.dumps({"entries": [["not", "integers"]]}))
-        with self.assertRaises(ValueError):
-            load_dictionary(malformed)
+        for bad in (
+            {"entries": [["not", "integers"]]},
+            {"entries": [[True, 2]]},
+        ):
+            malformed.write_text(json.dumps(bad))
+            with self.assertRaises(ValueError):
+                load_dictionary(malformed)
 
     def test_encode_rejects_vocabulary_budgets_outside_packed_range(self):
         for size in (CHESS_VOCAB_SIZE - 1, 65536):

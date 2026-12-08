@@ -23,6 +23,7 @@ from pondera.chess.vocabulary import (
     UCI_MOVE_TO_IDX,
     VALUE,
 )
+from pondera.data.trace import TRACE_GRAMMAR_VERSION
 from pondera.evaluation.checkpoint import evaluate_checkpoint, select_rows
 from pondera.evaluation.config import EvalConfig
 from pondera.evaluation.puzzles import solve_puzzle
@@ -62,7 +63,10 @@ def save_constant_model(path, decision=None):
             "arch": "pondera",
             "model_config": config,
             "model_state_dict": model.state_dict(),
-            "tokenizer_identity": {"merge_entries": []},
+            "tokenizer_identity": {
+                "grammar_version": TRACE_GRAMMAR_VERSION,
+                "merge_entries": [],
+            },
             "update": 7,
         },
         path,

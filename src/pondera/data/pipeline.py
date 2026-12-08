@@ -638,30 +638,30 @@ def _release_identity_contract(release, root_count):
         or not _is_int_range(traversal["focused_rounds"], 2)
     ):
         raise ValueError("Release synthesis traversal ranges are invalid")
-        reorder = synthesis["reorder"]
-        if (
-            not isinstance(reorder, dict)
-            or set(reorder) != REORDER_FIELDS
-            or not _is_probability(reorder["probability"])
-        ):
-            raise ValueError("Release synthesis reorder identity is invalid")
-        refuted = synthesis["refuted"]
-        if (
-            not isinstance(refuted, dict)
-            or set(refuted) != REFUTED_FIELDS
-            or not _is_probability(refuted["drop_all"])
-            or not _is_probability(refuted["keep_all"])
-            or float(refuted["drop_all"]) + float(refuted["keep_all"]) > 1.0 + 1e-9
-            or not _is_probability_range(refuted["partial_keep_range"])
-        ):
-            raise ValueError("Release synthesis refuted identity is invalid")
-        syn_board = synthesis["board"]
-        if (
-            not isinstance(syn_board, dict)
-            or set(syn_board) != BOARD_FIELDS
-            or not all(_is_probability(value) for value in syn_board.values())
-        ):
-            raise ValueError("Release synthesis board identity is invalid")
+    reorder = synthesis["reorder"]
+    if (
+        not isinstance(reorder, dict)
+        or set(reorder) != REORDER_FIELDS
+        or not _is_probability(reorder["probability"])
+    ):
+        raise ValueError("Release synthesis reorder identity is invalid")
+    refuted = synthesis["refuted"]
+    if (
+        not isinstance(refuted, dict)
+        or set(refuted) != REFUTED_FIELDS
+        or not _is_probability(refuted["drop_all"])
+        or not _is_probability(refuted["keep_all"])
+        or float(refuted["drop_all"]) + float(refuted["keep_all"]) > 1.0 + 1e-9
+        or not _is_probability_range(refuted["partial_keep_range"])
+    ):
+        raise ValueError("Release synthesis refuted identity is invalid")
+    syn_board = synthesis["board"]
+    if (
+        not isinstance(syn_board, dict)
+        or set(syn_board) != BOARD_FIELDS
+        or not all(_is_probability(value) for value in syn_board.values())
+    ):
+        raise ValueError("Release synthesis board identity is invalid")
 
     root_selection = metadata["root_selection"]
     if (

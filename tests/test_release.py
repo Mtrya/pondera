@@ -140,6 +140,20 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(validation["counts"]["train"], len(CASES))
         self.assertTrue((self.release / "validation.json").exists())
 
+    def test_identity_rejects_invalid_synthesis_axis_settings(self):
+        release = load_manifest(self.release / "release.json")
+        cases = {
+            "reorder": {"probability": 2.0},
+            "refuted": {"drop_all": 0.8, "keep_all": 0.8},
+            "board": {"omit_all": None},
+        }
+        for section, override in cases.items():
+            with self.subTest(section=section):
+                tampered = json.loads(json.dumps(release))
+                tampered["synthesis"][section].update(override)
+                with self.assertRaises(ValueError):
+                    validate_release_identity(tampered)
+
     def test_hf_columns_preserve_the_shared_scalar_contract(self):
         expected = {
             "fen": pa.string(),

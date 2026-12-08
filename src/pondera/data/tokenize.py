@@ -99,7 +99,7 @@ def load_dictionary(path):
     record = json.loads(Path(path).read_text(encoding="utf-8"))
     entries = record.get("entries") if isinstance(record, dict) else None
     if not isinstance(entries, list) or not all(
-        isinstance(entry, list) and all(isinstance(value, int) for value in entry)
+        isinstance(entry, list) and all(type(value) is int for value in entry)
         for entry in entries
     ):
         raise ValueError(f"Dictionary file has no integer merge entries: {path}")

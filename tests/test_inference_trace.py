@@ -22,6 +22,7 @@ from pondera.chess.vocabulary import (
     UCI_MOVE_TO_IDX,
     VALUE,
 )
+from pondera.data.trace import TRACE_GRAMMAR_VERSION
 from pondera.inference.trace import (
     Predictor,
     _DecodeState,
@@ -200,7 +201,10 @@ class GenerationTests(unittest.TestCase):
                         arch=model.architecture,
                         model_config=config,
                         model_state_dict=model.state_dict(),
-                        tokenizer_identity={"merge_entries": dictionary.entries},
+                        tokenizer_identity={
+                            "grammar_version": TRACE_GRAMMAR_VERSION,
+                            "merge_entries": dictionary.entries,
+                        },
                     ),
                     path,
                 )
@@ -310,10 +314,26 @@ class GenerationTests(unittest.TestCase):
 
     def test_black_and_mirrored_white_roots_produce_identical_logits_and_tokens(self):
         torch.manual_seed(640)
-        model = self.model()
+        model = PonderaModel(
+            segments=[{"blocks": ["softmax"]}],
+            hidden_size=16,
+            intermediate_size=32,
+            num_heads=2,
+            num_kv_heads=1,
+            vocab_size=CHESS_VOCAB_SIZE,
+        )
         predictor = Predictor(model, MergeDictionary(), {})
         black_fen = "r3k2r/pp1n1ppp/2p5/3pP3/8/8/PPP2PPP/R3K2R b Kq - 1 10"
         white_fen = "r3k2r/ppp2ppp/8/8/3Pp3/2P5/PP1N1PPP/R3K2R w Qk - 1 10"
+
+        # Control: the raw, non-mirrored frames produce different logits, so
+        # the equality below can only come from the canonical framing.
+        black_raw = torch.tensor(encode_board(black_fen, 2).tolist())
+        white_raw = torch.tensor(encode_board(white_fen, 2).tolist())
+        with torch.no_grad():
+            black_frame = model(black_raw, [0, len(black_raw)])
+            white_frame = model(white_raw, [0, len(white_raw)])
+        self.assertFalse(torch.equal(black_frame[-1], white_frame[-1]))
 
         black_logits = predictor.decision_logits(black_fen, 2, reasoning_tokens=3)
         white_logits = predictor.decision_logits(white_fen, 2, reasoning_tokens=3)
@@ -326,6 +346,39 @@ class GenerationTests(unittest.TestCase):
             white_fen, 2, reasoning_tokens=3, answer_tokens=6
         )
         self.assertEqual(black_gen.tokens, white_gen.tokens)
+
+    def test_checkpoints_with_a_different_grammar_are_rejected(self):
+        torch.manual_seed(640)
+        config = dict(
+            segments=[{"blocks": ["softmax"]}],
+            hidden_size=16,
+            intermediate_size=32,
+            num_heads=2,
+            num_kv_heads=1,
+            vocab_size=CHESS_VOCAB_SIZE,
+        )
+        model = PonderaModel(**config)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "checkpoint.pth"
+            for identity in (
+                {"merge_entries": []},
+                {
+                    "grammar_version": TRACE_GRAMMAR_VERSION - 1,
+                    "merge_entries": [],
+                },
+            ):
+                with self.subTest(identity=identity):
+                    torch.save(
+                        dict(
+                            arch=model.architecture,
+                            model_config=config,
+                            model_state_dict=model.state_dict(),
+                            tokenizer_identity=identity,
+                        ),
+                        path,
+                    )
+                    with self.assertRaises(ValueError):
+                        load_checkpoint(path)
 
 
 if __name__ == "__main__":
