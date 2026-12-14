@@ -33,7 +33,7 @@ from pondera.chess.vocabulary import (
 )
 from pondera.data.config import PuzzleSourceConfig
 from pondera.data.dataset import write_manifest
-from pondera.data.packing import PackedDocuments
+from pondera.data.packing import PACKED_FORMAT_VERSION, PackedDocuments
 from pondera.data.roots.pool import _position_key
 from pondera.data.roots.puzzles import export_probe_puzzles
 from pondera.evaluation.puzzles import solve_puzzle
@@ -89,7 +89,7 @@ def _write_packed(directory, documents, splits):
     write_manifest(
         directory / "packing.json",
         {
-            "format_version": 3,
+            "format_version": PACKED_FORMAT_VERSION,
             "source_dataset_id": "probe-test-dataset",
             "documents": len(documents),
             "tokens": int(len(tokens)),

@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 import torch
 
 from pondera.chess import _rules as rules
-from pondera.chess.codec import decode_value_token, encode_board
+from pondera.chess.codec import decode_value_token, encode_root_board
 from pondera.chess.merge import MergeDictionary, MergeDictionaryError, decode
 from pondera.chess.symmetry import reflect_uci
 from pondera.chess.vocabulary import (
@@ -21,6 +21,7 @@ from pondera.chess.vocabulary import (
     VALUE,
     VALUE_BINS,
 )
+from pondera.data.trace import TRACE_GRAMMAR_VERSION
 from pondera.models import PonderaModel
 
 
@@ -201,7 +202,7 @@ class Predictor:
         if reasoning_tokens < 0:
             raise ValueError("Require nonnegative reasoning tokens")
         self.model.eval()
-        prefix = encode_board(fen, repetition).tolist()
+        prefix = encode_root_board(fen, repetition).tolist()
         tokens = []
         state = _DecodeState()
         _, _, stop = self._reason(prefix, tokens, reasoning_tokens, state)
@@ -222,7 +223,7 @@ class Predictor:
             raise ValueError(
                 "Require nonnegative reasoning and positive answer budgets"
             )
-        prefix = encode_board(fen, repetition).tolist()
+        prefix = encode_root_board(fen, repetition).tolist()
         tokens = []
         answer_count = 0
         self.model.eval()
@@ -261,6 +262,13 @@ def load_checkpoint(path, device="cpu", *, loop_repetitions=None):
     if loop_repetitions is not None:
         model.override_repetitions(loop_repetitions)
     identity = state.get("tokenizer_identity", {})
+    grammar = identity.get("grammar_version")
+    if grammar != TRACE_GRAMMAR_VERSION:
+        raise ValueError(
+            f"Checkpoint grammar version {grammar!r} is incompatible with the"
+            f" current root-frame encoding (grammar {TRACE_GRAMMAR_VERSION});"
+            " serve it under the revision that produced it"
+        )
     dictionary = MergeDictionary(identity.get("merge_entries", ()))
     if model.vocab_size != CHESS_VOCAB_SIZE + len(dictionary):
         raise ValueError("Checkpoint vocabulary and merge entries disagree")

@@ -40,6 +40,12 @@ def main():
         type=Path,
         help="Curated release with stored trace atoms",
     )
+    encode.add_argument(
+        "--dictionary",
+        type=Path,
+        help="Reuse a fitted dictionary JSON (fit checkpoint or saved copy) "
+        "instead of fitting a new vocabulary",
+    )
     probe = commands.add_parser(
         "probe-puzzles",
         help="Export a stratified probe JSONL from the held-out puzzle tail",
@@ -99,13 +105,16 @@ def main():
         finally:
             signal.signal(signal.SIGTERM, previous_handler)
     elif args.command == "encode":
-        from pondera.data.tokenize import merge_and_encode
+        from pondera.data.tokenize import load_dictionary, merge_and_encode
 
         result = merge_and_encode(
             args.input,
             args.output,
             config.merge,
             max_document_tokens=config.max_document_tokens,
+            dictionary=None
+            if args.dictionary is None
+            else load_dictionary(args.dictionary),
         )
     else:
         from pondera.data.roots.puzzles import export_probe_puzzles, parquet_files

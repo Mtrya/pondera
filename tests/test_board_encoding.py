@@ -4,8 +4,13 @@ import numpy as np
 import torch
 
 from pondera.chess import _rules as rules
-from pondera.chess.codec import decode_board, encode_board, encode_boards
-from pondera.chess.symmetry import TOKEN_MIRROR
+from pondera.chess.codec import (
+    decode_board,
+    encode_board,
+    encode_boards,
+    encode_root_board,
+)
+from pondera.chess.symmetry import TOKEN_MIRROR, mirror_board_tokens
 from pondera.chess.tracker import repetition_count
 from pondera.chess.vocabulary import SIDE
 
@@ -111,19 +116,34 @@ class BoardEncodingTests(unittest.TestCase):
             "7k/8/8/8/8/8/p7/7K b - - 0 80",
             rules.STARTING_FEN,
         ]
-        ids = torch.from_numpy(encode_boards(fens, [3, 2, 1])).long()
+        expected = [
+            "r3k2r/8/8/3Pp3/8/8/8/R3K2R w Qk e6 99 400",
+            "7k/P7/8/8/8/8/8/7K w - - 0 80",
+            rules.STARTING_FEN,
+        ]
+        reps = [3, 2, 1]
+        ids = torch.from_numpy(encode_boards(fens, reps)).long()
         black = torch.tensor([True, True, False])
         mirror = torch.from_numpy(TOKEN_MIRROR)
         changed = torch.where(black[:, None], mirror[ids], ids)
         restored = torch.where(black[:, None], mirror[changed], changed)
         torch.testing.assert_close(restored, ids)
-        expected = [
-            "r3k2r/8/8/3Pp3/8/8/8/R3K2R b Qk e6 99 400",
-            "7k/P7/8/8/8/8/8/7K b - - 0 80",
-            rules.STARTING_FEN,
-        ]
-        for tokens, fen, repetition in zip(changed, expected, [3, 2, 1], strict=True):
+        for tokens, fen, repetition in zip(changed, expected, reps, strict=True):
             assert_decoded_board(self, tokens, fen, repetition)
+
+        # Canonical board mirroring is an involution and token-for-token identical
+        # to encoding the exact mirrored FEN.
+        for fen, mirrored_fen, repetition in zip(fens, expected, reps, strict=True):
+            raw = encode_board(fen, repetition)
+            canonical = encode_root_board(fen, repetition)
+            target = encode_board(mirrored_fen, repetition)
+            np.testing.assert_array_equal(canonical, target)
+            if fen.split()[1] == "b":
+                np.testing.assert_array_equal(mirror_board_tokens(raw), target)
+                np.testing.assert_array_equal(mirror_board_tokens(target), raw)
+                np.testing.assert_array_equal(
+                    encode_board(fen, repetition, mirror=True), target
+                )
 
 
 if __name__ == "__main__":

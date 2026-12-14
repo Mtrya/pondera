@@ -14,9 +14,9 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from pondera.data.dataset import (
+    DATA_FORMAT_VERSION,
     HF_COLUMNS,
     HF_SCHEMA,
-    READABLE_DATA_FORMATS,
     TRACE_SCHEMA,
     parquet_sources,
     read_release,
@@ -64,7 +64,7 @@ class _SplitParts:
                 HF_SCHEMA,
                 compression="zstd",
                 compression_level=3,
-                use_dictionary=["presentation", "turn", "final_move"],
+                use_dictionary=["turn", "final_move"],
             )
         self.writer.write_table(group, row_group_size=ROW_GROUP_ROWS)
         self.rows += group.num_rows
@@ -148,7 +148,7 @@ def export_hf(release, output, batch_size=1024, *, max_part_bytes=MAX_PART_BYTES
     manifest = read_release(release)
     if not manifest or not manifest.get("shards"):
         raise ValueError(f"Release has no completed shards: {release}")
-    if manifest.get("format_version") not in READABLE_DATA_FORMATS:
+    if manifest.get("format_version") != DATA_FORMAT_VERSION:
         raise ValueError(
             f"Unsupported release format_version: {manifest.get('format_version')}"
         )
