@@ -315,43 +315,10 @@ def _taps(
         if BACKWARD:
             tl.store(Partials + (batch * C + col) * 4 + tap, tl.sum(x * dy, 0), col < C)
         else:
-            w = tl.load(Weight + col * 4 + tap, col < C, 0.0).to(tl.float32)
+            w = tl.load(Weight + tap * C + col, col < C, 0.0).to(tl.float32)
             acc += x * w[None, :]
     if not BACKWARD:
         tl.store(Y + offset, acc, valid)
-
-
-@triton.jit
-def _tap_input_grad(
-    Grad,
-    Weight,
-    Offsets,
-    Uses,
-    DX,
-    C: tl.constexpr,
-    BLOCK: tl.constexpr,
-    ROWS: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    src = pid // tl.cdiv(C, BLOCK)
-    col = pid % tl.cdiv(C, BLOCK) * BLOCK + tl.arange(0, BLOCK)
-    # Each source owns all its uses, including repeated branch prefixes.
-    start = tl.load(Offsets + src)
-    stop = tl.load(Offsets + src + 1)
-    acc = tl.full((ROWS, BLOCK), 0.0, tl.float32)
-    while start < stop:
-        pos = start + tl.arange(0, ROWS)
-        use = tl.load(Uses + pos, pos < stop, 0)
-        valid = (pos[:, None] < stop) & (col[None, :] < C)
-        dy = tl.load(Grad + (use[:, None] // 4) * C + col[None, :], valid, 0.0).to(
-            tl.float32
-        )
-        w = tl.load(Weight + col[None, :] * 4 + use[:, None] % 4, valid, 0.0).to(
-            tl.float32
-        )
-        acc += dy * w
-        start += ROWS
-    tl.store(DX + src * C + col, tl.sum(acc, 0), col < C)
 
 
 class _StackConvolution(torch.autograd.Function):
@@ -360,7 +327,19 @@ class _StackConvolution(torch.autograd.Function):
         n, c = len(raw) - 1, raw.shape[1]
         out = raw.new_empty((n, c), dtype=torch.float32)
         ctx.grid = (triton.cdiv(n, 32) * triton.cdiv(c, 64),)
-        _taps[ctx.grid](raw, weight, plan.conv_ancestors, out, out, n, c, 32, 64, False)
+        weight = weight.T.contiguous()
+        _taps[ctx.grid](
+            raw,
+            weight,
+            plan.conv_ancestors,
+            out,
+            out,
+            n,
+            c,
+            32,
+            64,
+            False,
+        )
         ctx.save_for_backward(raw, weight)
         ctx.plan = plan
         return out
@@ -372,13 +351,18 @@ class _StackConvolution(torch.autograd.Function):
         grad = grad.contiguous()
         n, c = grad.shape
         parts = grad.new_empty((triton.cdiv(n, 32), c, 4))
-        dx = torch.empty_like(raw)
         _taps[ctx.grid](
             raw, weight, ctx.plan.conv_ancestors, grad, parts, n, c, 32, 64, True
         )
-        _tap_input_grad[((n + 1) * triton.cdiv(c, 64),)](
-            grad, weight, ctx.plan.conv_offsets, ctx.plan.conv_uses, dx, c, 64, 8
-        )
+        # Append a zero gradient for unused entries in each bucket. Gather
+        # weighted rows to avoid atomics when many branches share a prefix.
+        padded = torch.nn.functional.pad(grad, (0, 0, 0, 1))
+        contributions = (padded[:, None, :] * weight).reshape(-1, c)
+        sums = [
+            contributions.index_select(0, uses.flatten()).view(*uses.shape, c).sum(1)
+            for uses in ctx.plan.conv_uses
+        ]
+        dx = torch.cat(sums).index_select(0, ctx.plan.conv_inverse).to(raw.dtype)
         return dx, parts.sum(0), None
 
 
