@@ -1,11 +1,11 @@
 """Kimi Delta Attention with a packed kernel and an FP32 recurrence."""
 
 import math
+import os
 from dataclasses import dataclass
 
 import torch
 from torch import nn
-from torch.autograd.function import once_differentiable
 from torch.nn import functional as F
 
 from pondera.models.memory import RecurrentAttention, convolution_step
@@ -53,7 +53,11 @@ def delta_attention(
 ):
     """Run KDA over packed documents or a cached token."""
     cu_cpu, cu_device = prepared
-    if q.device.type in ("cuda", "npu"):
+    # FLA recurrent decode is inference-only. Keep differentiable single-step
+    # stack writes on the FP32 recurrence, even on accelerators.
+    if q.device.type in ("cuda", "npu") and not (
+        incremental and torch.is_grad_enabled()
+    ):
         from fla.ops.kda import chunk_kda, fused_recurrent_kda
 
         if incremental is None:
@@ -95,58 +99,33 @@ def delta_attention(
     ) if output_final_state else None
 
 
-class _StackStateRead(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, q_reads, bank, groups, scale):
-        ctx.save_for_backward(q_reads, bank)
-        ctx.groups, ctx.scale = groups, scale
-        out = torch.empty_like(q_reads)
-        offset = 0
-        with torch.autocast(device_type=q_reads.device.type, enabled=False):
-            for tokens, segment in groups:
-                rows = slice(offset, offset + len(tokens))
-                q = q_reads[rows]
-                if isinstance(segment, int):
-                    read = torch.einsum("nhd,hdv->nhv", q, bank[segment])
-                else:
-                    read = torch.einsum(
-                        "nhd,nhdv->nhv", q, bank.index_select(0, segment)
-                    )
-                out[rows] = read.mul_(scale)
-                offset = rows.stop
-        return out
+def _use_triton(x):
+    return x.device.type in ("cuda", "npu") or os.getenv("TRITON_INTERPRET") == "1"
 
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, dout):
-        q_reads, bank = ctx.saved_tensors
-        dq = torch.empty_like(q_reads)
-        d_bank = torch.zeros_like(bank)
-        offset = 0
-        with torch.autocast(device_type=q_reads.device.type, enabled=False):
-            for tokens, segment in ctx.groups:
-                rows = slice(offset, offset + len(tokens))
-                q, grad = q_reads[rows], dout[rows]
-                if isinstance(segment, int):
-                    dq[rows] = torch.einsum("nhv,hdv->nhd", grad, bank[segment]).mul_(
-                        ctx.scale
-                    )
-                    d_bank[segment].add_(
-                        torch.einsum("nhd,nhv->hdv", q, grad), alpha=ctx.scale
-                    )
-                else:
-                    state = bank.index_select(0, segment)
-                    dq[rows] = torch.einsum("nhv,nhdv->nhd", grad, state).mul_(
-                        ctx.scale
-                    )
-                    del state
-                    d_bank.index_add_(
-                        0,
-                        segment,
-                        torch.einsum("nhd,nhv->nhdv", q, grad).mul_(ctx.scale),
-                    )
-                offset = rows.stop
-        return dq, d_bank, None, None
+
+def _stack_reference(inputs, plan):
+    q, k, v, g, beta = inputs
+    bank = [None] * plan.slots
+    outputs = [None] * len(v)
+    rows = plan.segments.tolist()
+    tokens = plan.token_indices.tolist()
+    for slot, (parent, start, stop) in enumerate(rows):
+        state = bank[parent] if parent >= 0 else None
+        if start == stop:
+            t = tokens[start]
+            outputs[t] = (
+                torch.zeros_like(v[t])
+                if state is None
+                else (q[t].float().unsqueeze(-1) * state).sum(-2) * q.shape[-1] ** -0.5
+            )
+            continue
+        indices = tokens[start:stop]
+        result, state = delta_recurrent(*(x[indices] for x in inputs), state)
+        for t, value in zip(indices, result, strict=True):
+            outputs[t] = value
+        if slot < plan.slots:
+            bank[slot] = state
+    return torch.stack(outputs).to(v.dtype), torch.stack(bank) if bank else None
 
 
 @dataclass(frozen=True)
@@ -278,47 +257,21 @@ class KimiDeltaAttention(RecurrentAttention):
         return (q.unsqueeze(-1) * state.float()).sum(-2) * self.head_dim**-0.5
 
     def _stack_memory(self, inputs, plan, *, save=False):
-        q, _, v, _, _ = inputs
-        states, indices, pieces = [], [], []
-        for wave in plan.waves:
-            initial = (
-                states[-1].index_select(0, wave.parent_local_ids) if states else None
-            )
-            output, state = delta_attention(
-                *(tensor.index_select(0, wave.token_indices) for tensor in inputs),
-                (wave.cu_cpu, wave.cu_device),
-                initial,
-                output_final_state=True,
-                normalize_qk=self.readout_gate is None,
-                incremental=not torch.is_grad_enabled() and q.dtype == torch.float32,
-            )
-            indices.append(wave.token_indices)
-            pieces.append(output)
-            states.append(state)
+        q, k, v, g, beta = inputs
+        if self.readout_gate is None:
+            q, k = (_l2_normalize_fp32(x).to(x.dtype) for x in (q, k))
+        run = _stack_reference
+        if _use_triton(q):
+            from pondera.models._stack_kda_triton import stack_kda
 
-        reads = plan.read_token_indices
-        all_states = torch.cat(states) if states and (save or reads.numel()) else None
-        if reads.numel():
-            q_reads = self._stack_read_query(q.index_select(0, reads))
-            output = _StackStateRead.apply(
-                q_reads,
-                all_states.float(),
-                plan.hot_reads + plan.cold_reads,
-                self.head_dim**-0.5,
-            ).to(v.dtype)
-            if self.internals is not None:
-                name = f"kda/{self.internals_name}/pass{self.internals.pass_index}"
-                self.internals.rms(f"{name}/stack_read_rms", output)
-            indices.append(reads)
-            pieces.append(output)
-        zero_reads = plan.zero_read_token_indices
-        if zero_reads.numel():
-            indices.append(zero_reads)
-            pieces.append(v.new_zeros((len(zero_reads), *v.shape[1:])))
-        output = v.new_empty(v.shape)
-        if indices:
-            output = output.index_copy(0, torch.cat(indices), torch.cat(pieces))
-        return output, all_states
+            run = stack_kda
+        output, bank = run((q, k, v, g, beta), plan)
+        if self.internals is not None and plan.read_token_indices.numel():
+            name = f"kda/{self.internals_name}/pass{self.internals.pass_index}"
+            self.internals.rms(
+                f"{name}/stack_read_rms", output[plan.read_token_indices]
+            )
+        return output, bank if save else None
 
     def _project_stack(self, x, prepared, plan, *, save=False):
         chron_dim = self.chron_heads * self.head_dim
@@ -339,9 +292,14 @@ class KimiDeltaAttention(RecurrentAttention):
                 else:
                     chron = conv(raw[:, :chron_dim], prepared, weight=weight)
             raw = F.pad(raw[:, chron_dim:], (0, 0, 1, 0))
-            taps = raw[plan.conv_ancestors]
-            weight = conv.weight[chron_dim:, 0].T
-            stack = F.silu((taps * weight).sum(dim=1)).to(raw.dtype)
+            weight = conv.weight[chron_dim:, 0]
+            if _use_triton(raw):
+                from pondera.models._stack_kda_triton import stack_convolution
+
+                stack = stack_convolution(raw, weight, plan)
+            else:
+                stack = (raw[plan.conv_ancestors] * weight.T).sum(dim=1)
+            stack = F.silu(stack).to(raw.dtype)
             vectors.append(
                 torch.cat((chron, stack), dim=-1) if self.chron_heads else stack
             )
@@ -447,6 +405,7 @@ class KimiDeltaAttention(RecurrentAttention):
                 prepared,
                 stack_state,
                 output_final_state=True,
+                incremental=True,
                 normalize_qk=self.readout_gate is None,
             )
             frames[position] = state, tuple(stack_tails)

@@ -1,16 +1,22 @@
 """Delta-memory arithmetic, document isolation and cached/full equivalence."""
 
 import unittest
+from itertools import accumulate
 
 import torch
 
-from pondera.models.delta import delta_recurrent
+from pondera.models.delta import KimiDeltaAttention, _l2_normalize_fp32, delta_recurrent
+from pondera.models.navigation import BACK, BOARD, ENTER, RESET, ROOT
+from pondera.models.stack_topology import prepare_stack_kda, prepare_stack_kda_prefill
 
 
 class DeltaTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(1)
         torch.manual_seed(640)
+        self.table = tuple(
+            (i,) for i in range(max(ENTER, ROOT, BOARD, BACK, RESET) + 1)
+        )
 
     def test_scalar_residual_write_and_value_gradient(self):
         q = k = torch.ones(3, 1, 1)
@@ -35,3 +41,101 @@ class DeltaTests(unittest.TestCase):
         # The first association halves while the orthogonal key writes four.
         torch.testing.assert_close(output.flatten(), torch.tensor([1.0, 4.0]))
         torch.testing.assert_close(state, torch.tensor([[[0.5], [4.0]]]))
+
+    def test_branching_stack_against_independent_chronological_paths(self):
+        # The first document pops a deep branch. The second repeatedly
+        # returns to one root, sharing it across several groups of siblings.
+        tokens = [ROOT] + [ENTER] * 10 + [BACK] * 10
+        paths = [list(range(i + 1)) for i in range(11)]
+        paths.extend(list(range(n)) for n in range(10, 0, -1))
+        reads = set(range(11, 21))
+        root = len(tokens)
+        tokens.append(ROOT)
+        paths.append([root])
+        for _ in range(36):
+            paths.extend(([root, len(tokens)], [root]))
+            tokens.extend((ENTER, RESET))
+            reads.add(len(tokens) - 1)
+        plan = prepare_stack_kda(tokens, [0, root, len(tokens)], self.table, "cpu")
+        for gated, signed, heads in ((False, True, 2), (True, False, 4)):
+            attention = KimiDeltaAttention(
+                16, 4, 2, readout_gate=gated, signed_beta=signed, stack_heads=heads
+            )
+            x = torch.randn(len(tokens), 16, requires_grad=True)
+            vectors = [torch.randn_like(x, requires_grad=True) for _ in range(3)]
+            inputs = tuple(z[:, -heads:] for z in attention._memory_inputs(vectors, x))
+            actual, _ = attention._stack_memory(inputs, plan)
+            q, k, v, g, beta = inputs
+            if not gated:
+                q, k = (_l2_normalize_fp32(z) for z in (q, k))
+            outputs = []
+            for t, path in enumerate(paths):
+                indices = path + [t] if t in reads else path
+                b = beta[indices]
+                decay = g[indices]
+                if t in reads:
+                    # A zero write and unit retention leave the restored path unchanged.
+                    b[-1] = 0
+                    decay[-1] = 0
+                outputs.append(
+                    delta_recurrent(q[indices], k[indices], v[indices], decay, b)[0][-1]
+                )
+            expected = torch.stack(outputs)
+            self.check_stack_gradients(actual, expected, inputs)
+
+    def check_stack_gradients(self, actual, expected, inputs):
+        upstream = torch.randn_like(actual)
+        observed = torch.autograd.grad(actual, inputs, upstream, retain_graph=True)
+        reference = torch.autograd.grad(expected, inputs, upstream)
+        for a, b in zip((actual, *observed), (expected, *reference), strict=True):
+            tol = 0.02 if actual.dtype == torch.bfloat16 else 1e-4
+            torch.testing.assert_close(a, b, atol=tol, rtol=tol)
+
+    def test_stack_unbranched_documents_and_extreme_decay(self):
+        for lengths, d, dtype in (
+            ((3, 2), 88, torch.float32),
+            ((4,), 88, torch.bfloat16),
+            ((35,), 5, torch.float32),
+        ):
+            n = sum(lengths)
+            boundaries = [0, *accumulate(lengths)]
+            plan = prepare_stack_kda([BOARD] * n, boundaries, self.table, "cpu")
+            attention = KimiDeltaAttention(d * 2, 2, 1, stack_heads=2)
+            q, k, v = [
+                torch.randn(n, 2, d, dtype=dtype, requires_grad=True) for _ in range(3)
+            ]
+            g = -torch.rand(n, 2, d)
+            g[1, :, ::2] = -1000
+            beta = torch.rand(n, 2, requires_grad=True)
+            inputs = q, k, v, g.requires_grad_(), beta
+            actual, _ = attention._stack_memory(inputs, plan)
+            q, k = (_l2_normalize_fp32(z).to(dtype) for z in (q, k))
+            expected = torch.cat(
+                [
+                    delta_recurrent(q[a:b], k[a:b], v[a:b], g[a:b], beta[a:b])[0]
+                    for a, b in zip(boundaries[:-1], boundaries[1:], strict=True)
+                ]
+            ).to(dtype)
+            self.check_stack_gradients(actual, expected, inputs)
+
+    def test_prefill_retains_active_states_and_their_gradients(self):
+        tokens = [ROOT, ENTER, ENTER, BACK, ENTER]
+        plan, _, retained = prepare_stack_kda_prefill(tokens, self.table, "cpu")
+        attention = KimiDeltaAttention(8, 2, 1, stack_heads=2)
+        q, k, v = (torch.randn(5, 2, 4, requires_grad=True) for _ in range(3))
+        g = (-torch.rand_like(v)).requires_grad_()
+        beta = torch.rand(5, 2, requires_grad=True)
+        inputs = q, k, v, g, beta
+        _, bank = attention._stack_memory(inputs, plan, save=True)
+        slots = dict(retained)
+        paths = ([0], [0, 1], [0, 1, 4])
+        self.assertEqual(set(slots), {0, 1, 4})
+        actual = torch.stack([bank[slots[path[-1]]] for path in paths])
+        q, k = (_l2_normalize_fp32(z) for z in (q, k))
+        expected = torch.stack(
+            [
+                delta_recurrent(q[path], k[path], v[path], g[path], beta[path])[1]
+                for path in paths
+            ]
+        )
+        self.check_stack_gradients(actual, expected, inputs[1:])
