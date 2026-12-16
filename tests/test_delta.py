@@ -57,17 +57,14 @@ class DeltaTests(unittest.TestCase):
             tokens.extend((ENTER, RESET))
             reads.add(len(tokens) - 1)
         plan = prepare_stack_kda(tokens, [0, root, len(tokens)], self.table, "cpu")
-        for gated, signed, heads in ((False, True, 2), (True, False, 4)):
-            attention = KimiDeltaAttention(
-                16, 4, 2, readout_gate=gated, signed_beta=signed, stack_heads=heads
-            )
+        for heads in (2, 4):
+            attention = KimiDeltaAttention(16, 4, 2, stack_heads=heads)
             x = torch.randn(len(tokens), 16, requires_grad=True)
             vectors = [torch.randn_like(x, requires_grad=True) for _ in range(3)]
             inputs = tuple(z[:, -heads:] for z in attention._memory_inputs(vectors, x))
             actual, _ = attention._stack_memory(inputs, plan)
             q, k, v, g, beta = inputs
-            if not gated:
-                q, k = (_l2_normalize_fp32(z) for z in (q, k))
+            q, k = (_l2_normalize_fp32(z) for z in (q, k))
             outputs = []
             for t, path in enumerate(paths):
                 indices = path + [t] if t in reads else path

@@ -80,14 +80,6 @@ def dashboard(record):
             "stack_read_rms",
         ):
             grouped.setdefault(f"internal/stack_kda/{parts[-1]}", []).append(value)
-        elif key.startswith("tree_attn/") and parts[-1] in (
-            "root_mass",
-            "effective_keys",
-            "max_prob",
-            "tree_rms",
-            "chron_rms",
-        ):
-            grouped.setdefault(f"internal/tree_attn/{parts[-1]}", []).append(value)
     for pass_key, group in exported.items():
         values[f"internal/cross_pass_group_rms/pass_{pass_key[4:]}_exported_groups"] = (
             math.sqrt(sum(value**2 for value in group) / len(group))

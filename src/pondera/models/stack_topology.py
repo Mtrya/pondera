@@ -1,4 +1,4 @@
-"""Active chess paths and packed attention plans for the visible trace."""
+"""Active chess paths and packed stack-KDA plans for the visible trace."""
 
 from copy import copy
 from dataclasses import dataclass, field
@@ -28,18 +28,14 @@ def _moves(ops, in_board):
 class StackCursor:
     root_done: bool = False
     root: int = -1
-    root_tokens: list[int] = field(default_factory=list)
     frames: list[list[int]] = field(default_factory=list)
     in_board: bool = True
     final: bool = False
     final_tip: int = -1
-    final_tokens: list[int] = field(default_factory=list)
 
     def copy(self):
         cursor = copy(self)
-        cursor.root_tokens = self.root_tokens.copy()
         cursor.frames = [frame.copy() for frame in self.frames]
-        cursor.final_tokens = self.final_tokens.copy()
         return cursor
 
     def _top_token(self):
@@ -49,7 +45,6 @@ class StackCursor:
         if not self.root_done:
             parent = self.root
             self.root = index
-            self.root_tokens.append(index)
             if ROOT in ops:
                 self.root_done = True
                 self.in_board = False
@@ -60,12 +55,10 @@ class StackCursor:
             self.frames.clear()
             self.in_board = False
             self.final_tip = index
-            self.final_tokens = [index]
             return self.root, True
         if self.final:
             parent = self.final_tip
             self.final_tip = index
-            self.final_tokens.append(index)
             return parent, True
         if BACK in ops:
             self.in_board = False
@@ -317,91 +310,3 @@ def prepare_stack_kda_prefill(tokens, table, device):
         np.asarray(parents), np.asarray(writes), device, tips
     )
     return plan, cursor, zip(tips, segments, strict=True)
-
-
-@dataclass(frozen=True)
-class TreeAttentionDocument:
-    start: int
-    stop: int
-    root_end: int
-    branch_indices: torch.Tensor
-    branch_mask: torch.Tensor
-    branch_lengths: np.ndarray
-    branch_indices_cpu: np.ndarray
-    branch_mask_cpu: np.ndarray
-    _chunk_cache: dict = field(default_factory=dict, repr=False, compare=False)
-
-    def branch_chunks(self, query_chunk):
-        chunks = self._chunk_cache.get(query_chunk)
-        if chunks is None:
-            device = self.branch_indices.device
-            built = []
-            for offset in range(0, len(self.branch_lengths), query_chunk):
-                rows = slice(offset, offset + query_chunk)
-                width = int(self.branch_lengths[rows].max())
-                flat = np.flatnonzero(self.branch_mask_cpu[rows, :width])
-                targets = self.branch_indices_cpu[rows, :width].reshape(-1)[flat]
-                built.append(
-                    (
-                        rows,
-                        self.branch_indices[rows, :width],
-                        self.branch_mask[rows, :width],
-                        torch.from_numpy(flat).to(device, non_blocking=True),
-                        torch.from_numpy(targets).to(device, non_blocking=True),
-                    )
-                )
-            chunks = tuple(built)
-            self._chunk_cache[query_chunk] = chunks
-        return chunks
-
-
-@dataclass(frozen=True)
-class TreeAttentionPlan:
-    documents: tuple[TreeAttentionDocument, ...]
-
-
-def prepare_tree_document(tokens, start, stop, table, device, cursor):
-    rows = []
-    for index, (_, write) in enumerate(
-        _stack_links(tokens, start, stop, table, cursor), start
-    ):
-        if index <= cursor.root:
-            continue
-        branch = (
-            cursor.final_tokens.copy()
-            if cursor.final
-            else [t for frame in cursor.frames for t in frame]
-        )
-        if not write:
-            branch.append(index)
-        rows.append(branch)
-
-    lengths = np.asarray([len(row) for row in rows], dtype=np.int64)
-    width = int(lengths.max(initial=0))
-    indices = np.zeros((len(rows), width), dtype=np.int64)
-    mask = np.zeros((len(rows), width), dtype=np.bool_)
-    for i, row in enumerate(rows):
-        indices[i, : len(row)] = np.asarray(row, dtype=np.int64) - start
-        mask[i, : len(row)] = True
-    return TreeAttentionDocument(
-        start,
-        stop,
-        cursor.root if cursor.root >= 0 else start - 1,
-        torch.from_numpy(indices).to(device, non_blocking=True),
-        torch.from_numpy(mask).to(device, non_blocking=True),
-        lengths,
-        indices,
-        mask,
-    )
-
-
-def prepare_tree_attention(tokens, boundaries, table, device):
-    return TreeAttentionPlan(
-        tuple(
-            prepare_tree_document(
-                tokens, int(start), int(stop), table, device, StackCursor()
-            )
-            for start, stop in zip(boundaries[:-1], boundaries[1:], strict=True)
-            if start < stop
-        )
-    )

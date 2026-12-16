@@ -133,11 +133,7 @@ class GenerationTests(unittest.TestCase):
                     "repeat": 2,
                     "blocks": ["kda", {"attention": "softmax", "group_end": True}],
                 },
-                {
-                    "blocks": [
-                        {"attention": "softmax", "value_source": "token_embedding"}
-                    ]
-                },
+                {"blocks": [{"attention": "softmax"}]},
             ],
             block_attn_res=True,
             hidden_size=16,
@@ -176,11 +172,7 @@ class GenerationTests(unittest.TestCase):
                         {"attention": "softmax", "navigation": True, "group_end": True},
                     ],
                 },
-                {
-                    "blocks": [
-                        {"attention": "softmax", "value_source": "token_embedding"}
-                    ]
-                },
+                {"blocks": [{"attention": "softmax"}]},
             ],
             block_attn_res=True,
             hidden_size=16,

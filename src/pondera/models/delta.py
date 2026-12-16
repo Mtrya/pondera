@@ -48,7 +48,6 @@ def delta_attention(
     prepared,
     cache=None,
     output_final_state=False,
-    normalize_qk=True,
     incremental=None,
 ):
     """Run KDA over packed documents or a cached token."""
@@ -74,12 +73,11 @@ def delta_attention(
             initial_state=cache,
             output_final_state=output_final_state,
             cu_seqlens=cu_device,
-            use_qk_l2norm_in_kernel=normalize_qk,
+            use_qk_l2norm_in_kernel=True,
             **options,
         )
         return output.squeeze(0), state
-    if normalize_qk:
-        q, k = (_l2_normalize_fp32(tensor).to(tensor.dtype) for tensor in (q, k))
+    q, k = (_l2_normalize_fp32(tensor).to(tensor.dtype) for tensor in (q, k))
     outputs, states = [], []
     for index, (start, stop) in enumerate(
         zip(cu_cpu[:-1].tolist(), cu_cpu[1:].tolist())
@@ -144,20 +142,10 @@ class StackKdaCache:
 
 
 class KimiDeltaAttention(RecurrentAttention):
-    def __init__(
-        self,
-        hidden_size,
-        num_heads,
-        num_kv_heads,
-        *,
-        readout_gate=False,
-        signed_beta=False,
-        stack_heads=0,
-    ):
+    def __init__(self, hidden_size, num_heads, num_kv_heads, *, stack_heads=0):
         super().__init__(hidden_size, num_heads)
         self.stack_heads = stack_heads
         self.chron_heads = num_heads - stack_heads
-        self.signed_beta = signed_beta
         self.beta = nn.Linear(hidden_size, num_heads, bias=False)
         self.decay = nn.Sequential(
             nn.Linear(hidden_size, self.head_dim, bias=False),
@@ -167,16 +155,6 @@ class KimiDeltaAttention(RecurrentAttention):
             nn.Linear(hidden_size, self.head_dim, bias=False),
             nn.Linear(self.head_dim, hidden_size, bias=True),
         )
-        if readout_gate:
-            self.readout_static = nn.Parameter(torch.ones(hidden_size))
-            self.readout_gate = nn.Sequential(
-                nn.Linear(hidden_size, self.head_dim, bias=False),
-                nn.Linear(self.head_dim, hidden_size, bias=True),
-            )
-            nn.init.zeros_(self.readout_gate[1].bias)
-        else:
-            self.readout_static = None
-            self.readout_gate = None
         self.A_log = nn.Parameter(torch.empty(num_heads).uniform_(1.0, 16).log())
         dt = torch.exp(
             torch.empty(hidden_size).uniform_(math.log(0.001), math.log(0.1))
@@ -191,19 +169,7 @@ class KimiDeltaAttention(RecurrentAttention):
         q, k, v = (tensor.view(-1, self.num_heads, self.head_dim) for tensor in vectors)
         decay = F.softplus(self.decay(x).float() + self.dt_bias).view_as(q)
         decay = -self.A_log.exp()[None, :, None] * decay
-        beta = self.beta(x).float()
-        if self.signed_beta:
-            beta = 2.0 * (beta * (2.0 / 3.0) - math.log(3.0)).sigmoid()
-        else:
-            beta = beta.sigmoid()
-        readout_gain = None
-        if self.readout_gate is not None:
-            q_norm = _l2_normalize_fp32(q)
-            k = _l2_normalize_fp32(k).to(k.dtype)
-            readout_gain = self.readout_static.float().view(
-                1, self.num_heads, self.head_dim
-            ) * (2.0 * self.readout_gate(x).float().sigmoid().view_as(q))
-            q = (q_norm * readout_gain).to(q.dtype)
+        beta = self.beta(x).float().sigmoid()
         if self.internals is not None:
             name = f"kda/{self.internals_name}/pass{self.internals.pass_index}"
             retention = decay.exp()
@@ -221,10 +187,6 @@ class KimiDeltaAttention(RecurrentAttention):
                     self.internals.mean(
                         f"{name}/chron_retention", retention[:, : self.chron_heads]
                     )
-            if self.signed_beta:
-                self.internals.mean(f"{name}/beta_gt_1", (beta > 1.0).float())
-            if readout_gain is not None:
-                self.internals.mean(f"{name}/readout_gain", readout_gain)
         return q, k, v, decay, beta
 
     def _memory(self, vectors, x, prepared, cache=None, output_final_state=False):
@@ -233,7 +195,6 @@ class KimiDeltaAttention(RecurrentAttention):
             prepared,
             cache,
             output_final_state,
-            normalize_qk=self.readout_gate is None,
         )
 
     def _split_memory_inputs(self, vectors, x):
@@ -253,22 +214,15 @@ class KimiDeltaAttention(RecurrentAttention):
             prepared,
             state,
             save,
-            normalize_qk=self.readout_gate is None,
         )
 
-    def _stack_read_query(self, q):
-        if self.readout_gate is None:
-            q = _l2_normalize_fp32(q).to(q.dtype)
-        return q.float()
-
     def _stack_read(self, q, state):
-        q = self._stack_read_query(q)
+        q = _l2_normalize_fp32(q).to(q.dtype).float()
         return (q.unsqueeze(-1) * state.float()).sum(-2) * self.head_dim**-0.5
 
     def _stack_memory(self, inputs, plan, *, save=False):
         q, k, v, g, beta = inputs
-        if self.readout_gate is None:
-            q, k = (_l2_normalize_fp32(x).to(x.dtype) for x in (q, k))
+        q, k = (_l2_normalize_fp32(x).to(x.dtype) for x in (q, k))
         run = _stack_reference
         if _use_triton(q):
             from pondera.models._stack_kda_triton import stack_kda
@@ -421,7 +375,6 @@ class KimiDeltaAttention(RecurrentAttention):
                 stack_state,
                 output_final_state=True,
                 incremental=True,
-                normalize_qk=self.readout_gate is None,
             )
             frames[position] = state, tuple(stack_tails)
         elif stack_state is None:

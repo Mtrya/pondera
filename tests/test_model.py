@@ -7,7 +7,6 @@ import unittest
 from importlib.util import find_spec
 
 import torch
-from torch.nn import functional as F
 
 from pondera.chess import _rules as rules
 from pondera.chess.codec import encode_board
@@ -35,10 +34,9 @@ from pondera.models.softmax import (
     CausalSelfAttention,
     eager_varlen_attention,
     situ_glu,
-    tree_varlen_attention,
     varlen_attention,
 )
-from pondera.models.stack_topology import prepare_stack_kda, prepare_tree_attention
+from pondera.models.stack_topology import prepare_stack_kda
 from pondera.training.muon import split_parameters
 
 MODEL = dict(
@@ -52,7 +50,7 @@ MODEL = dict(
                 {"attention": "kda", "group_end": True},
             ],
         },
-        {"blocks": [{"attention": "softmax", "value_source": "token_embedding"}]},
+        {"blocks": [{"attention": "softmax"}]},
     ],
     block_attn_res=True,
     hidden_size=32,
@@ -306,146 +304,6 @@ class ModelTests(unittest.TestCase):
         torch.testing.assert_close(
             torch.cat((prefix, last)), full, rtol=0.02, atol=0.002
         )
-
-
-class KDAOptionsTests(unittest.TestCase):
-    def setUp(self):
-        torch.set_num_threads(1)
-        torch.manual_seed(17)
-
-    @torch.no_grad()
-    def test_kda_options_preserve_causality_packing_and_cached_parity(self):
-        ids, cu = packed_ids()
-        changed = ids.clone()
-        changed[-1] = (changed[-1] + 1) % MODEL["vocab_size"]
-        for readout_gate, signed_beta in ((True, False), (False, True), (True, True)):
-            with self.subTest(readout_gate=readout_gate, signed_beta=signed_beta):
-                model = PonderaModel(
-                    **MODEL, kda_readout_gate=readout_gate, kda_signed_beta=signed_beta
-                ).eval()
-                packed = model(ids, cu)
-                torch.testing.assert_close(
-                    packed[:-1], model(changed, cu)[:-1], rtol=0, atol=0
-                )
-                for start, stop in zip(cu[:-1].tolist(), cu[1:].tolist()):
-                    doc = ids[start:stop]
-                    full = model(doc, [0, len(doc)])
-                    torch.testing.assert_close(
-                        packed[start:stop], full, rtol=2e-5, atol=3e-5
-                    )
-                    prefix, cache = model.forward_cached(doc[:-1], [0, len(doc) - 1])
-                    last, _ = model.forward_cached(doc[-1:], [0, len(doc)], cache)
-                    torch.testing.assert_close(
-                        torch.cat((prefix, last)), full, rtol=2e-5, atol=3e-5
-                    )
-
-    def test_readout_parameters_split_between_adamw_and_muon(self):
-        attention = KimiDeltaAttention(32, 4, 2, readout_gate=True)
-        muon, adamw = split_parameters(attention)
-        muon_ids = {id(param) for param in muon}
-        adamw_ids = {id(param) for param in adamw}
-        self.assertEqual(attention.readout_static.ndim, 1)
-        self.assertIn(id(attention.readout_static), adamw_ids)
-        self.assertIn(id(attention.readout_gate[1].bias), adamw_ids)
-        for projection in attention.readout_gate:
-            self.assertIn(id(projection.weight), muon_ids)
-            self.assertGreater(projection.weight.norm().item(), 0.0)
-
-    @torch.no_grad()
-    def test_readout_static_changes_query_reads_and_preserves_state(self):
-        attention = KimiDeltaAttention(2, 1, 1, readout_gate=True)
-        x = torch.zeros(2, 2)
-        basis = torch.eye(2)
-        # Orthogonal keys write to separate rows. Large values make RMSNorm's
-        # epsilon negligible when comparing uniformly scaled reads.
-        vectors = torch.ones_like(x), basis, 16 * basis
-        prepared = attention.prepare([0, 2], x.device)
-        read, state = attention._memory(vectors, x, prepared, output_final_state=True)
-        output = attention._output(x, read)
-
-        attention.readout_static.mul_(2)
-        scaled, scaled_state = attention._memory(
-            vectors, x, prepared, output_final_state=True
-        )
-        torch.testing.assert_close(scaled_state, state, rtol=0, atol=0)
-        torch.testing.assert_close(scaled, 2 * read, rtol=0, atol=0)
-        torch.testing.assert_close(attention._output(x, scaled), output)
-
-        attention.readout_static[0].mul_(2)
-        changed, changed_state = attention._memory(
-            vectors, x, prepared, output_final_state=True
-        )
-        torch.testing.assert_close(changed_state, state, rtol=0, atol=0)
-        self.assertFalse(torch.allclose(attention._output(x, changed)[-1], output[-1]))
-
-    def test_signed_beta_matches_value_and_slope_at_zero_and_extends_writes(self):
-        attention = KimiDeltaAttention(1, 1, 1, signed_beta=True)
-        unsigned = KimiDeltaAttention(1, 1, 1)
-        x = torch.ones(1, 1)
-        prepared = attention.prepare([0, 1], x.device)
-        # A single unit key and value write beta into empty memory. At zero
-        # logit, the ordinary sigmoid has value 1/2 and slope 1/4.
-        vectors = x, 8 * x, x
-        with torch.no_grad():
-            attention.beta.weight.zero_()
-        logits = []
-        with attention.beta.register_forward_hook(
-            lambda _module, _inputs, output: logits.append(output)
-        ):
-            _, state = attention._memory(vectors, x, prepared, output_final_state=True)
-        (slope,) = torch.autograd.grad(state.sum(), logits[0])
-        self.assertAlmostEqual(state.item(), 0.5, places=6)
-        self.assertAlmostEqual(slope.item(), 0.25, places=6)
-
-        with torch.no_grad():
-            attention.beta.weight.fill_(10.0)
-            unsigned.load_state_dict(attention.state_dict())
-            _, signed_state = attention._memory(
-                vectors, x, prepared, output_final_state=True
-            )
-            _, unsigned_state = unsigned._memory(
-                vectors, x, prepared, output_final_state=True
-            )
-        self.assertGreater(signed_state.item(), 1.0)
-        self.assertLess(signed_state.item(), 2.0)
-        self.assertLess(unsigned_state.item(), 1.0)
-
-    def test_kda_options_require_booleans(self):
-        config = MODEL.copy()
-        config.pop("vocab_size")
-        for option in ("kda_readout_gate", "kda_signed_beta"):
-            with self.subTest(option=option), self.assertRaises(ValueError):
-                validate_model_config({**config, option: 1})
-
-    @torch.no_grad()
-    def test_internals_reports_enabled_kda_metrics(self):
-        ids, cu = packed_ids()
-        for option, metric in (
-            ("kda_readout_gate", "readout_gain"),
-            ("kda_signed_beta", "beta_gt_1"),
-        ):
-            with self.subTest(option=option):
-                model = PonderaModel(**MODEL, **{option: True}).eval()
-                internals = Internals()
-                attach(model, internals)
-                model(ids, cu)
-                self.assertEqual(
-                    {
-                        key
-                        for key in internals.report()
-                        if key.endswith(("/readout_gain", "/beta_gt_1"))
-                    },
-                    {
-                        f"kda/{layer}/{metric}"
-                        for layer in (
-                            "lay01/pass1",
-                            "lay02/pass1",
-                            "lay02/pass2",
-                            "lay04/pass1",
-                            "lay04/pass2",
-                        )
-                    },
-                )
 
 
 class LoopExecutionTests(unittest.TestCase):
@@ -768,30 +626,26 @@ class StackTopologyTests(unittest.TestCase):
         x = torch.randn(len(self.ids), 8)
         boundaries = [0, len(x)]
         plan = prepare_stack_kda(self.ids.tolist(), boundaries, self.table, x.device)
-        for readout_gate in (False, True):
-            with self.subTest(readout_gate=readout_gate):
-                stack = KimiDeltaAttention(
-                    8, 2, 1, stack_heads=2, readout_gate=readout_gate
-                )
-                chron = KimiDeltaAttention(8, 2, 1, readout_gate=readout_gate)
-                chron.load_state_dict(stack.state_dict(), strict=True)
-                actual = stack(x, stack.prepare(boundaries, x.device), stack_plan=plan)
-                expected = self.chronological_kda(chron, x)
-                torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
+        stack = KimiDeltaAttention(8, 2, 1, stack_heads=2)
+        chron = KimiDeltaAttention(8, 2, 1)
+        chron.load_state_dict(stack.state_dict(), strict=True)
+        actual = stack(x, stack.prepare(boundaries, x.device), stack_plan=plan)
+        expected = self.chronological_kda(chron, x)
+        torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
 
-                upstream = torch.randn_like(actual)
-                actual.backward(upstream)
-                expected.backward(upstream)
-                for (name, param), reference in zip(
-                    stack.named_parameters(), chron.parameters(), strict=True
-                ):
-                    torch.testing.assert_close(
-                        param.grad,
-                        reference.grad,
-                        rtol=2e-4,
-                        atol=2e-5,
-                        msg=lambda message: f"{name}: {message}",
-                    )
+        upstream = torch.randn_like(actual)
+        actual.backward(upstream)
+        expected.backward(upstream)
+        for (name, param), reference in zip(
+            stack.named_parameters(), chron.parameters(), strict=True
+        ):
+            torch.testing.assert_close(
+                param.grad,
+                reference.grad,
+                rtol=2e-4,
+                atol=2e-5,
+                msg=lambda message: f"{name}: {message}",
+            )
 
     def chronological_kda(self, chron, x):
         outputs = []
@@ -818,115 +672,9 @@ class StackTopologyTests(unittest.TestCase):
                 zero[..., 0],
                 chron.prepare([0, 1], x.device),
                 cache=state,
-                normalize_qk=chron.readout_gate is None,
             )
             outputs.append(chron._output(x[t : t + 1], memory))
         return torch.cat(outputs)
-
-    def test_chunked_tree_gqa_matches_per_query_sdpa_gradients(self):
-        root_only = self.ids[: self.positions["depth"]]
-        offset = len(root_only)
-        tokens = torch.cat((root_only, self.ids))
-        paths = [list(range(t + 1)) for t in range(offset)]
-        for t, path in enumerate(self.paths):
-            active = [i + offset for i in path]
-            paths.append([*active, t + offset] if t in self.reads else active)
-        plan = prepare_tree_attention(
-            tokens.tolist(), [0, offset, len(tokens)], self.table, tokens.device
-        )
-
-        for dtype in (torch.float32, torch.bfloat16):
-            with self.subTest(dtype=dtype):
-                inputs = [
-                    torch.randn(len(tokens), h, 4).to(dtype).requires_grad_()
-                    for h in (8, 2, 2)
-                ]
-                q, k, v = [
-                    tensor.detach().float().requires_grad_() for tensor in inputs
-                ]
-                with torch.autocast(
-                    "cpu", dtype=torch.bfloat16, enabled=dtype == torch.bfloat16
-                ):
-                    actual = tree_varlen_attention(*inputs, plan, query_chunk=4)
-                expected = torch.cat(
-                    [
-                        F.scaled_dot_product_attention(
-                            q[t : t + 1].transpose(0, 1),
-                            k[active].repeat_interleave(4, dim=1).transpose(0, 1),
-                            v[active].repeat_interleave(4, dim=1).transpose(0, 1),
-                        ).transpose(0, 1)
-                        for t, active in enumerate(paths)
-                    ]
-                )
-                upstream = torch.randn_like(actual)
-                actual_grads = torch.autograd.grad(actual, inputs, upstream)
-                expected_grads = torch.autograd.grad(
-                    expected, (q, k, v), upstream.float()
-                )
-                # The BF16 root receives rounded gradients from both attention calls.
-                rtol, atol = (2e-5, 5e-6) if dtype == torch.float32 else (1e-2, 2e-2)
-                for observed, reference in zip(
-                    (actual, *actual_grads), (expected, *expected_grads), strict=True
-                ):
-                    torch.testing.assert_close(
-                        observed.float(), reference, rtol=rtol, atol=atol
-                    )
-
-    @torch.no_grad()
-    def test_tree_attention_matches_sdpa_and_ignores_popped_siblings(self):
-        attention = CausalSelfAttention(24, 6, 3, tree_kv_heads=1)
-        attention.o.weight.copy_(torch.eye(24))
-        length = len(self.ids)
-        q, k, v = (torch.randn(length, heads, 4) for heads in (6, 3, 3))
-        plan = prepare_tree_attention(
-            self.ids.tolist(), [0, length], self.table, q.device
-        )
-        prepared = attention.prepare([0, length], q.device)
-        actual = attention.attend_projected(q, k, v, prepared, tree_plan=plan).view(
-            length, 6, 4
-        )
-
-        for t, path in enumerate(self.paths):
-            active = [*path, t] if t in self.reads else list(path)
-            expected = F.scaled_dot_product_attention(
-                q[t : t + 1, 4:].transpose(0, 1),
-                k[active, 2:].repeat_interleave(2, dim=1).transpose(0, 1),
-                v[active, 2:].repeat_interleave(2, dim=1).transpose(0, 1),
-            )
-            torch.testing.assert_close(
-                actual[t, 4:], expected[:, 0], rtol=2e-6, atol=2e-6
-            )
-        expected_chron = F.scaled_dot_product_attention(
-            q[:, :4].transpose(0, 1),
-            k[:, :2].repeat_interleave(2, dim=1).transpose(0, 1),
-            v[:, :2].repeat_interleave(2, dim=1).transpose(0, 1),
-            is_causal=True,
-        ).transpose(0, 1)
-        torch.testing.assert_close(actual[:, :4], expected_chron)
-
-        popped = [self.positions[name] for name in ("board_move", "e5", "nf3", "value")]
-        later = [
-            self.positions[name]
-            for name in (
-                "back_after_board_move",
-                "back_to_e4",
-                "c5",
-                "reset",
-                "composite",
-                "final",
-                "pv_e5",
-            )
-        ]
-        changed_k, changed_v = k.clone(), v.clone()
-        changed_k[popped] += 10
-        changed_v[popped] -= 10
-        changed = attention.attend_projected(
-            q, changed_k, changed_v, prepared, tree_plan=plan
-        ).view(length, 6, 4)
-        torch.testing.assert_close(
-            changed[later, 4:], actual[later, 4:], rtol=0, atol=0
-        )
-        self.assertFalse(torch.equal(changed[later, :4], actual[later, :4]))
 
     @torch.no_grad()
     def test_topology_cached_packed_and_causal_model_execution(self):
@@ -935,16 +683,13 @@ class StackTopologyTests(unittest.TestCase):
         other = torch.tensor([3, 1, 4, BACK, FINAL])
         packed = torch.cat((ids, other))
         cu = [0, length, len(packed)]
-        for stack_heads, tree_kv_heads in ((2, 0), (0, 1), (0, 2), (2, 1)):
-            with self.subTest(stack_heads=stack_heads, tree_kv_heads=tree_kv_heads):
-                combined = bool(stack_heads and tree_kv_heads)
+        for stack_heads, navigation in ((2, False), (2, True), (4, True)):
+            with self.subTest(stack_heads=stack_heads, navigation=navigation):
                 model = PonderaModel(
                     **{
                         **MODEL,
                         "vocab_size": CHESS_VOCAB_SIZE + len(self.dictionary),
                         "kda_stack_heads": stack_heads,
-                        "kda_readout_gate": combined,
-                        "kda_signed_beta": combined,
                         "segments": [
                             MODEL["segments"][0],
                             {
@@ -954,11 +699,7 @@ class StackTopologyTests(unittest.TestCase):
                                     {
                                         "attention": "softmax",
                                         "group_end": True,
-                                        "tree_kv_heads": tree_kv_heads,
-                                        "navigation": combined,
-                                        "value_source": "token_embedding"
-                                        if combined
-                                        else "hidden",
+                                        "navigation": navigation,
                                     },
                                 ],
                             },
@@ -1023,41 +764,10 @@ class StackTopologyTests(unittest.TestCase):
         for heads in (-1, config["num_heads"] + 1, True):
             with self.subTest(kda_stack_heads=heads), self.assertRaises(ValueError):
                 validate_model_config({**config, "kda_stack_heads": heads})
-        for kind, tree_kv, kv_heads in (
-            ("kda", 1, 2),
-            ("softmax", -1, 2),
-            ("softmax", True, 2),
-            ("softmax", 3, 2),
-            ("softmax", 2, 1),
-        ):
-            with (
-                self.subTest(kind=kind, tree_kv_heads=tree_kv, kv_heads=kv_heads),
-                self.assertRaises(ValueError),
-            ):
-                validate_model_config(
-                    {
-                        **config,
-                        "num_kv_heads": kv_heads,
-                        "segments": [
-                            {"blocks": [{"attention": kind, "tree_kv_heads": tree_kv}]},
-                        ],
-                    }
-                )
 
     def test_explicitly_disabled_options_match_omitted_options_bitwise(self):
         default = PonderaModel(**MODEL)
-        segments = [
-            {
-                **segment,
-                "blocks": [
-                    (dict(attention=block) if isinstance(block, str) else block)
-                    | {"tree_kv_heads": 0}
-                    for block in segment["blocks"]
-                ],
-            }
-            for segment in MODEL["segments"]
-        ]
-        disabled = PonderaModel(**{**MODEL, "segments": segments, "kda_stack_heads": 0})
+        disabled = PonderaModel(**{**MODEL, "kda_stack_heads": 0})
         disabled.load_state_dict(default.state_dict(), strict=True)
         ids, cu = packed_ids()
         expected, actual = default(ids, cu), disabled(ids, cu)
@@ -1085,7 +795,6 @@ class StackTopologyTests(unittest.TestCase):
                             {
                                 "attention": "softmax",
                                 "group_end": True,
-                                "tree_kv_heads": 1,
                             },
                         ],
                     },
@@ -1110,17 +819,8 @@ class StackTopologyTests(unittest.TestCase):
             "kda/lay01/pass1/stack_rms",
             "kda/lay01/pass1/chron_rms",
             "kda/lay01/pass1/stack_read_rms",
-            "tree_attn/lay03/pass1/root_mass",
-            "tree_attn/lay03/pass2/root_mass",
-            "tree_attn/lay03/pass1/effective_keys",
-            "tree_attn/lay03/pass1/max_prob",
-            "tree_attn/lay03/pass1/tree_rms",
-            "tree_attn/lay03/pass1/chron_rms",
         ):
             self.assertIn(suffix, metrics)
-        self.assertGreaterEqual(metrics["tree_attn/lay03/pass1/root_mass"], 0.0)
-        self.assertLessEqual(metrics["tree_attn/lay03/pass1/root_mass"], 1.0)
-        self.assertGreaterEqual(metrics["tree_attn/lay03/pass1/effective_keys"], 1.0)
         panel = dashboard({"metrics": metrics})
         for key in (
             "internal/stack_kda/stack_gate",
@@ -1128,11 +828,6 @@ class StackTopologyTests(unittest.TestCase):
             "internal/stack_kda/stack_retention",
             "internal/stack_kda/chron_retention",
             "internal/stack_kda/stack_read_rms",
-            "internal/tree_attn/root_mass",
-            "internal/tree_attn/effective_keys",
-            "internal/tree_attn/max_prob",
-            "internal/tree_attn/tree_rms",
-            "internal/tree_attn/chron_rms",
         ):
             self.assertIn(key, panel)
 

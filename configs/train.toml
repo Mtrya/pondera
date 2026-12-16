@@ -3,14 +3,15 @@ hidden_size = 704
 intermediate_size = 1456
 num_heads = 8
 num_kv_heads = 2
-factorized_move_head = false
+factorized_move_head = true
 block_attn_res = true
+kda_stack_heads = 2
 loop_gate_rank = 16
 
 [[model.segments]]
 blocks = [
   "kda",
-  { attention = "kda", group_end = true },
+  "kda",
   "kda",
   { attention = "kda", group_end = true },
 ]
@@ -19,11 +20,11 @@ blocks = [
 repeat = 3
 blocks = [
   "kda",
-  { attention = "kda", group_end = true },
   "kda",
-  { attention = "softmax", group_end = true },
   "kda",
-  { attention = "kda", group_end = true },
+  { attention = "softmax", group_end = true, navigation = true },
+  "kda",
+  "kda",
   "kda",
   { attention = "kda", group_end = true },
 ]
@@ -31,7 +32,7 @@ blocks = [
 [[model.segments]]
 blocks = [
   "kda",
-  { attention = "kda", group_end = true },
+  "kda",
   "kda",
   { attention = "softmax", group_end = true },
 ]

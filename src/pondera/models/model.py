@@ -14,7 +14,7 @@ from pondera.models.loop_message import LoopMessage
 from pondera.models.move_head import FactorizedMoveHead
 from pondera.models.navigation import navigation_sources, navigation_table
 from pondera.models.softmax import CausalSelfAttention, RMSNorm, situ_glu
-from pondera.models.stack_topology import prepare_stack_kda, prepare_tree_attention
+from pondera.models.stack_topology import prepare_stack_kda
 from pondera.models.temporal_navigation import NavigationRead
 
 
@@ -27,24 +27,17 @@ class Block(nn.Module):
         num_kv_heads,
         attention,
         *,
-        kda_readout_gate=False,
-        kda_signed_beta=False,
         kda_stack_heads=0,
-        tree_kv_heads=0,
     ):
         super().__init__()
         self.norm_attention = RMSNorm(width)
         self.attention = (
-            CausalSelfAttention(
-                width, num_heads, num_kv_heads, tree_kv_heads=tree_kv_heads
-            )
+            CausalSelfAttention(width, num_heads, num_kv_heads)
             if attention == "softmax"
             else KimiDeltaAttention(
                 width,
                 num_heads,
                 num_kv_heads,
-                readout_gate=kda_readout_gate,
-                signed_beta=kda_signed_beta,
                 stack_heads=kda_stack_heads,
             )
         )
@@ -70,7 +63,6 @@ class PonderaModel(nn.Module):
             block for segment in segments for block in segment.blocks
         )
         self.kda_stack_heads = settings.get("kda_stack_heads", 0)
-        self.has_tree_attention = any(spec.tree_kv_heads for spec in self.block_configs)
         self.segment_sizes = tuple(len(segment.blocks) for segment in segments)
         self.repetitions = tuple(segment.repeat for segment in segments)
         self.loop_segments = tuple(
@@ -90,10 +82,7 @@ class PonderaModel(nn.Module):
                 settings["num_heads"],
                 settings["num_kv_heads"],
                 spec.attention,
-                kda_readout_gate=settings.get("kda_readout_gate", False),
-                kda_signed_beta=settings.get("kda_signed_beta", False),
                 kda_stack_heads=self.kda_stack_heads,
-                tree_kv_heads=spec.tree_kv_heads,
             )
             for segment in segments
             for spec in segment.blocks
@@ -118,10 +107,6 @@ class PonderaModel(nn.Module):
             }
         )
         self._navigation_table = None
-        if any(spec.value_source == "token_embedding" for spec in self.block_configs):
-            self.register_buffer("value_rms_scale", torch.ones(width), persistent=False)
-        else:
-            self.value_rms_scale = None
         self._configure_loops(width, settings.get("loop_gate_rank", 16), segments)
 
     def _configure_loops(self, width, gate_rank, segments):
@@ -171,7 +156,7 @@ class PonderaModel(nn.Module):
 
     @property
     def needs_tokenizer(self) -> bool:
-        return bool(self.navigation or self.kda_stack_heads or self.has_tree_attention)
+        return bool(self.navigation or self.kda_stack_heads)
 
     def bind_tokenizer(self, dictionary):
         if self.needs_tokenizer:
@@ -186,26 +171,6 @@ class PonderaModel(nn.Module):
         sources = navigation_sources(tokens, boundaries, self._navigation_table)
         receivers = np.flatnonzero(sources[:, 0] >= 0)
         return receivers, sources[receivers]
-
-    def _token_values(self, embedding):
-        if self.value_rms_scale is None:
-            return None
-        if self.depth_reads:
-            embedding = embedding.float()
-        eps = self.blocks[0].norm_attention.eps
-        if (
-            embedding.device.type == "npu"
-            and embedding.dtype == self.value_rms_scale.dtype == torch.float32
-        ):
-            import torch_npu
-
-            return torch_npu.npu_rms_norm(embedding, self.value_rms_scale, epsilon=eps)[
-                0
-            ]
-        return (
-            embedding
-            * torch.rsqrt(embedding.float().square().mean(dim=-1, keepdim=True) + eps)
-        ).to(embedding.dtype)
 
     def _read(self, position, residual, sources, partial_start):
         if not self.depth_reads or position == 0:
@@ -223,14 +188,12 @@ class PonderaModel(nn.Module):
         group_start,
         has_partial_group,
         previous,
-        token_values,
         prepared,
         cu_seqlens,
         cache,
         navigation_reads,
         host_tokens,
         stack_plan,
-        tree_plan,
         message,
     ):
         block = self.blocks[index]
@@ -247,22 +210,12 @@ class PonderaModel(nn.Module):
         x = block.norm_attention(x)
         attention = block.attention
         options = {}
-        if spec.tree_kv_heads or (spec.attention == "kda" and self.kda_stack_heads):
+        if spec.attention == "kda" and self.kda_stack_heads:
             if prepared is None:
                 options = {"host_tokens": host_tokens, "table": self._navigation_table}
-            elif spec.tree_kv_heads:
-                options = {"tree_plan": tree_plan}
             else:
                 options = {"stack_plan": stack_plan}
-        if spec.value_source == "token_embedding":
-            q, k, v = attention._project(x, value_input=token_values)
-            if prepared is None:
-                attended, attention_cache = attention.attend_projected_cached(
-                    q, k, v, cu_seqlens, attention_cache, **options
-                )
-            else:
-                attended = attention.attend_projected(q, k, v, prepared, **options)
-        elif prepared is None:
+        if prepared is None:
             attended, attention_cache = attention.forward_cached(
                 x, cu_seqlens, attention_cache, **options
             )
@@ -293,7 +246,6 @@ class PonderaModel(nn.Module):
         navigation_reads=None,
         host_tokens=None,
         stack_plan=None,
-        tree_plan=None,
     ):
         prepared = None
         if not cached:
@@ -310,7 +262,6 @@ class PonderaModel(nn.Module):
         outgoing = []
         recompute = not cached and self.training and self.activation_checkpointing
         embedding = self.token_embedding(input_ids)
-        token_values = self._token_values(embedding)
         residual = group_start = embedding
         sources = (summarize(embedding),) if self.depth_reads else ()
         if self.internals is not None:
@@ -346,7 +297,6 @@ class PonderaModel(nn.Module):
                         group_start,
                         group_start is not residual,
                         previous,
-                        token_values,
                         None
                         if prepared is None
                         else prepared[type(self.blocks[index].attention)],
@@ -355,7 +305,6 @@ class PonderaModel(nn.Module):
                         navigation_reads,
                         host_tokens,
                         stack_plan,
-                        tree_plan,
                         message,
                     )
                     if recompute:
@@ -417,7 +366,7 @@ class PonderaModel(nn.Module):
     def forward(
         self, input_ids, cu_seqlens, *, navigation_reads=None, host_tokens=None
     ):
-        stack_plan = tree_plan = None
+        stack_plan = None
         if self.needs_tokenizer:
             table = self._navigation_table
             if table is None:
@@ -433,16 +382,11 @@ class PonderaModel(nn.Module):
                 stack_plan = prepare_stack_kda(
                     host_np, cu_seqlens, table, input_ids.device
                 )
-            if self.has_tree_attention:
-                tree_plan = prepare_tree_attention(
-                    host_np, cu_seqlens, table, input_ids.device
-                )
         return self._execute(
             input_ids,
             cu_seqlens,
             navigation_reads=navigation_reads,
             stack_plan=stack_plan,
-            tree_plan=tree_plan,
         )[0]
 
     def forward_cached(self, input_ids, cu_seqlens, caches=None, *, host_tokens=None):
