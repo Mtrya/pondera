@@ -31,6 +31,17 @@ class RMSNorm(nn.Module):
 
 def situ_glu(gate, up):
     """SiTU-GLU: (4·tanh(g/4) ⊙ σ(g)) ⊙ (25·tanh(u/25)), |output| ≤ 100."""
+    if (
+        gate.device.type == "npu"
+        and gate.dtype == up.dtype == torch.bfloat16
+        and gate.is_contiguous()
+        and up.is_contiguous()
+        and gate.shape == up.shape
+        and gate.numel()
+    ):
+        from pondera.models._gates_triton import SiTU
+
+        return SiTU.apply(gate, up)
     return (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (
         25.0 * torch.tanh(up / 25.0)
     )

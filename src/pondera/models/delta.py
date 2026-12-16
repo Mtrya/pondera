@@ -236,11 +236,20 @@ class KimiDeltaAttention(RecurrentAttention):
             normalize_qk=self.readout_gate is None,
         )
 
+    def _split_memory_inputs(self, vectors, x):
+        return zip(
+            *(
+                t.split((self.chron_heads, self.stack_heads), dim=1)
+                for t in self._memory_inputs(vectors, x)
+            ),
+            strict=True,
+        )
+
     def _chron_memory(self, inputs, prepared, state=None, save=False):
         if not self.chron_heads:
             return inputs[2][:, :0], None
         return delta_attention(
-            *(tensor[:, : self.chron_heads].contiguous() for tensor in inputs),
+            *(tensor.contiguous() for tensor in inputs),
             prepared,
             state,
             save,
@@ -275,37 +284,49 @@ class KimiDeltaAttention(RecurrentAttention):
 
     def _project_stack(self, x, prepared, plan, *, save=False):
         chron_dim = self.chron_heads * self.head_dim
-        vectors, histories, raw_stack = [], [], []
+        chron_vectors, histories, raw_stack, weights = [], [], [], []
         for projection, conv in (
             (self.q, self.q_conv),
             (self.k, self.k_conv),
             (self.v, self.v_conv),
         ):
-            raw = projection(x)
+            chron_raw, stack_raw = projection(x).split(
+                (chron_dim, self.stack_heads * self.head_dim), dim=1
+            )
             if self.chron_heads:
                 weight = conv.weight[:chron_dim]
                 if save:
                     chron, history = conv.forward_cached(
-                        raw[:, :chron_dim], prepared, weight=weight
+                        chron_raw, prepared, weight=weight
                     )
                     histories.append(history)
                 else:
-                    chron = conv(raw[:, :chron_dim], prepared, weight=weight)
-            raw = F.pad(raw[:, chron_dim:], (0, 0, 1, 0))
-            weight = conv.weight[chron_dim:, 0]
-            if _use_triton(raw):
-                from pondera.models._stack_kda_triton import stack_convolution
+                    chron = conv(chron_raw, prepared, weight=weight)
+                chron_vectors.append(chron)
+            raw_stack.append(stack_raw)
+            weights.append(conv.weight[chron_dim:, 0])
 
-                stack = stack_convolution(raw, weight, plan)
-            else:
-                stack = (raw[plan.conv_ancestors] * weight.T).sum(dim=1)
-            stack = F.silu(stack).to(raw.dtype)
-            vectors.append(
-                torch.cat((chron, stack), dim=-1) if self.chron_heads else stack
-            )
-            if save:
-                raw_stack.append(raw)
-        return vectors, tuple(histories), raw_stack
+        if _use_triton(x):
+            from pondera.models._stack_kda_triton import stack_convolution
+
+            stack = stack_convolution(torch.cat(raw_stack, 1), torch.cat(weights), plan)
+            stacks = stack.chunk(3, dim=1)
+        else:
+            stacks = [
+                F.silu((F.pad(t, (0, 0, 1, 0))[plan.conv_ancestors] * w.T).sum(1)).to(
+                    t.dtype
+                )
+                for t, w in zip(raw_stack, weights, strict=True)
+            ]
+        vectors = list(stacks)
+        if self.chron_heads:
+            vectors = [
+                torch.cat((chron, stack), dim=1)
+                for chron, stack in zip(chron_vectors, stacks, strict=True)
+            ]
+        if save:
+            raw_stack = [F.pad(t, (0, 0, 1, 0)) for t in raw_stack]
+        return vectors, tuple(histories), raw_stack if save else []
 
     def forward(self, x, prepared, *, stack_plan=None):
         if not self.stack_heads:
@@ -313,11 +334,9 @@ class KimiDeltaAttention(RecurrentAttention):
         if not len(x):
             return self._output(x, x.reshape(0, self.num_heads, self.head_dim))
         vectors, _, _ = self._project_stack(x, prepared, stack_plan)
-        inputs = self._memory_inputs(vectors, x)
-        chron, _ = self._chron_memory(inputs, prepared)
-        stack, _ = self._stack_memory(
-            tuple(tensor[:, self.chron_heads :] for tensor in inputs), stack_plan
-        )
+        chron_inputs, stack_inputs = self._split_memory_inputs(vectors, x)
+        chron, _ = self._chron_memory(chron_inputs, prepared)
+        stack, _ = self._stack_memory(stack_inputs, stack_plan)
         if self.internals is not None:
             name = f"kda/{self.internals_name}/pass{self.internals.pass_index}"
             self.internals.rms(f"{name}/stack_rms", stack)
@@ -330,11 +349,9 @@ class KimiDeltaAttention(RecurrentAttention):
         vectors, histories, raw_stack = self._project_stack(
             x, prepared, plan, save=True
         )
-        inputs = self._memory_inputs(vectors, x)
-        chron, chron_state = self._chron_memory(inputs, prepared, save=True)
-        stack, states = self._stack_memory(
-            tuple(tensor[:, self.chron_heads :] for tensor in inputs), plan, save=True
-        )
+        chron_inputs, stack_inputs = self._split_memory_inputs(vectors, x)
+        chron, chron_state = self._chron_memory(chron_inputs, prepared, save=True)
+        stack, states = self._stack_memory(stack_inputs, plan, save=True)
         frames = {}
         for tip, segment in retained:
             taps = plan.conv_ancestors[tip, 1:]
@@ -392,13 +409,11 @@ class KimiDeltaAttention(RecurrentAttention):
                     raw.dtype
                 )
             )
-        inputs = self._memory_inputs(vectors, x)
+        chron_inputs, stack_inputs = self._split_memory_inputs(vectors, x)
         chron, chron_state = self._chron_memory(
-            inputs, prepared, chron_state, save=True
+            chron_inputs, prepared, chron_state, save=True
         )
-        stack_inputs = tuple(
-            tensor[:, self.chron_heads :].contiguous() for tensor in inputs
-        )
+        stack_inputs = tuple(t.contiguous() for t in stack_inputs)
         if write:
             stack, state = delta_attention(
                 *stack_inputs,
@@ -440,7 +455,27 @@ class KimiDeltaAttention(RecurrentAttention):
         return self._output(x, memory), cache
 
     def _output(self, x, memory):
-        gate = self.gate(x).view_as(memory).sigmoid()
+        gate = self.gate(x).view_as(memory)
+        if (
+            memory.device.type == "npu"
+            and self.internals is None
+            and self.head_dim == 88
+            and memory.dtype == gate.dtype == torch.bfloat16
+            and self.norm_output.weight.dtype == torch.float32
+            and torch.is_autocast_enabled("npu")
+            and torch.get_autocast_dtype("npu") == torch.bfloat16
+            and memory.is_contiguous()
+            and gate.is_contiguous()
+            and memory.numel()
+        ):
+            from pondera.models._gates_triton import GatedNorm
+
+            return self.o(
+                GatedNorm.apply(
+                    memory, gate, self.norm_output.weight, self.norm_output.eps
+                ).reshape_as(x)
+            )
+        gate = gate.sigmoid()
         if self.internals is not None:
             name = f"kda/{self.internals_name}/pass{self.internals.pass_index}"
             self.internals.mean(f"{name}/gate", gate)

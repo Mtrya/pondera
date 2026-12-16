@@ -203,10 +203,15 @@ def _stack(
 
 def _launch(inputs, plan, out, bank, residual=None, grad_bank=None):
     n, h, d = out.shape
+    backward = residual is None
     bv = min(32, triton.next_power_of_2(d))
+    bk = triton.next_power_of_2(d)
+    if out.device.type == "npu" and d == 88:
+        # Ascend supports non-power-of-two tiles. Keep the padded key
+        # reduction in forward to preserve its FP32 summation order.
+        bk, bv = (88 if backward else 128), 48
     tiles = triton.cdiv(d, bv)
     groups = len(plan.groups) - 1
-    backward = residual is None
     extra = [bank] * 8
     if backward:
         edges = bank.new_empty((plan.slots + groups, h, d, d))
@@ -243,7 +248,7 @@ def _launch(inputs, plan, out, bank, residual=None, grad_bank=None):
             plan.slots,
             h,
             d,
-            triton.next_power_of_2(d),
+            bk,
             bv,
             *(x.stride(0) for x in inputs),
             grouped,
@@ -292,6 +297,8 @@ def _taps(
     Weight,
     Ancestors,
     Y,
+    Pre,
+    DPre,
     Partials,
     N,
     C: tl.constexpr,
@@ -306,64 +313,104 @@ def _taps(
     valid = (row[:, None] < N) & (col[None, :] < C)
     offset = row[:, None] * C + col[None, :]
     if BACKWARD:
+        z = tl.load(Pre + offset, valid, 0.0)
+        sigma = tl.sigmoid(z)
         dy = tl.load(Y + offset, valid, 0.0).to(tl.float32)
+        dy *= sigma * (1.0 + z * (1.0 - sigma))
+        tl.store(DPre + offset, dy, valid)
     else:
         acc = tl.full((ROWS, BLOCK), 0.0, tl.float32)
     for tap in tl.static_range(4):
         src = tl.load(Ancestors + row * 4 + tap, row < N, 0)
-        x = tl.load(X + src[:, None] * C + col[None, :], valid, 0.0).to(tl.float32)
+        x = tl.load(
+            X + (src[:, None] - 1) * C + col[None, :], valid & (src[:, None] > 0), 0.0
+        ).to(tl.float32)
         if BACKWARD:
-            tl.store(Partials + (batch * C + col) * 4 + tap, tl.sum(x * dy, 0), col < C)
+            tl.store(Partials + (batch * 4 + tap) * C + col, tl.sum(x * dy, 0), col < C)
         else:
             w = tl.load(Weight + tap * C + col, col < C, 0.0).to(tl.float32)
             acc += x * w[None, :]
     if not BACKWARD:
-        tl.store(Y + offset, acc, valid)
+        tl.store(Pre + offset, acc, valid)
+        tl.store(Y + offset, acc * tl.sigmoid(acc), valid)
+
+
+@triton.jit
+def _input_grad(DPre, Weight, Offsets, Uses, DX, C: tl.constexpr, BLOCK: tl.constexpr):
+    # One owner per input accumulates all branch contributions without atomics.
+    row = tl.program_id(0)
+    col = tl.arange(0, BLOCK)
+    pos = tl.load(Offsets + row)
+    end = tl.load(Offsets + row + 1)
+    acc = tl.full((BLOCK,), 0.0, tl.float32)
+    while pos < end:
+        use = tl.load(Uses + pos)
+        dy = tl.load(DPre + (use // 4) * C + col, col < C, 0.0)
+        w = tl.load(Weight + (use % 4) * C + col, col < C, 0.0)
+        acc += dy * w
+        pos += 1
+    tl.store(DX + row * C + col, acc, col < C)
 
 
 class _StackConvolution(torch.autograd.Function):
     @staticmethod
     def forward(ctx, raw, weight, plan):
-        n, c = len(raw) - 1, raw.shape[1]
-        out = raw.new_empty((n, c), dtype=torch.float32)
-        ctx.grid = (triton.cdiv(n, 32) * triton.cdiv(c, 64),)
+        n, c = raw.shape
+        out = torch.empty_like(raw)
+        pre = raw.new_empty(raw.shape, dtype=torch.float32)
+        ctx.block = 528 if raw.device.type == "npu" and c == 528 else 256
+        ctx.grid = (triton.cdiv(n, 8) * triton.cdiv(c, ctx.block),)
         weight = weight.T.contiguous()
         _taps[ctx.grid](
             raw,
             weight,
             plan.conv_ancestors,
             out,
-            out,
+            pre,
+            pre,
+            pre,
             n,
             c,
-            32,
-            64,
+            8,
+            ctx.block,
             False,
         )
-        ctx.save_for_backward(raw, weight)
+        ctx.save_for_backward(raw, weight, pre)
         ctx.plan = plan
         return out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad):
-        raw, weight = ctx.saved_tensors
-        grad = grad.contiguous()
+        raw, weight, pre = ctx.saved_tensors
         n, c = grad.shape
-        parts = grad.new_empty((triton.cdiv(n, 32), c, 4))
+        parts = pre.new_empty((triton.cdiv(n, 8), 4, c))
+        dpre = torch.empty_like(pre)
         _taps[ctx.grid](
-            raw, weight, ctx.plan.conv_ancestors, grad, parts, n, c, 32, 64, True
+            raw,
+            weight,
+            ctx.plan.conv_ancestors,
+            grad.contiguous(),
+            pre,
+            dpre,
+            parts,
+            n,
+            c,
+            8,
+            ctx.block,
+            True,
         )
-        # Append a zero gradient for unused entries in each bucket. Gather
-        # weighted rows to avoid atomics when many branches share a prefix.
-        padded = torch.nn.functional.pad(grad, (0, 0, 0, 1))
-        contributions = (padded[:, None, :] * weight).reshape(-1, c)
-        sums = [
-            contributions.index_select(0, uses.flatten()).view(*uses.shape, c).sum(1)
-            for uses in ctx.plan.conv_uses
-        ]
-        dx = torch.cat(sums).index_select(0, ctx.plan.conv_inverse).to(raw.dtype)
-        return dx, parts.sum(0), None
+        dx = torch.empty_like(raw)
+        _input_grad[(n,)](
+            dpre,
+            weight,
+            ctx.plan.conv_offsets,
+            ctx.plan.conv_uses,
+            dx,
+            c,
+            triton.next_power_of_2(c),
+        )
+        return dx, parts.sum(0).T, None
 
 
 def stack_convolution(raw, weight, plan):

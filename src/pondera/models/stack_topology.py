@@ -91,15 +91,15 @@ class StackCursor:
         return self.root, False
 
 
-MAX_SEG_LEN = 16
+MAX_SEG_LEN = 4
 _GROUP_SIZE = 32
 
 
 @dataclass(frozen=True)
 class StackKdaPlan:
     conv_ancestors: torch.Tensor
-    conv_inverse: torch.Tensor
-    conv_uses: tuple[torch.Tensor, ...]
+    conv_offsets: torch.Tensor
+    conv_uses: torch.Tensor
     read_token_indices: torch.Tensor
     # Internal rows precede leaves and reads. Each row holds parent, start,
     # stop in token_indices. A read has start == stop.
@@ -149,23 +149,11 @@ def _internal_schedule(parent):
 
 
 def _convolution_uses(ancestors, indices):
-    # Group sources by fan-out so each input gradient is a dense reduction
-    # in stable token order. Power-of-two widths keep padding below 2x.
+    # Source zero is padding. CSR rows 0..N-1 own sources 1..N in stable
+    # output token order. Each use encodes 4 * output_token + tap.
     taps = ancestors.ravel().astype(np.min_scalar_type(len(ancestors)))
-    counts = np.bincount(taps, minlength=len(ancestors) + 1)
-    starts = counts.cumsum() - counts
-    counts[0] = 0  # Constant padding never receives gradients.
-    uses = np.argsort(taps, kind="stable")
-    widths = np.ceil(np.log2(np.maximum(counts, 1))).astype(int)
-    rows = np.argsort(widths, kind="stable")
-    buckets = []
-    for group in np.split(rows, np.flatnonzero(np.diff(widths[rows])) + 1):
-        columns = np.arange(1 << widths[group[0]])
-        valid = columns < counts[group, None]
-        bucket = np.full(valid.shape, len(taps), dtype=np.int32)
-        bucket[valid] = uses[(starts[group, None] + columns)[valid]]
-        buckets.append(indices(bucket))
-    return indices(np.argsort(rows)), tuple(buckets)
+    offsets = np.bincount(taps, minlength=len(ancestors) + 1).cumsum()
+    return indices(offsets), indices(np.argsort(taps, kind="stable"))
 
 
 def _stack_kda_plan(parent, write, device, retain=()):
@@ -229,13 +217,13 @@ def _stack_kda_plan(parent, write, device, retain=()):
             device, non_blocking=True
         )
 
-    inverse, buckets = _convolution_uses(ancestors, indices)
+    conv_offsets, conv_uses = _convolution_uses(ancestors, indices)
     # Transfer the launch ranges together, keeping host-side grid sizes.
     ranges = indices(np.concatenate(waves)) if waves else None
     plan = StackKdaPlan(
         torch.from_numpy(ancestors).to(device, non_blocking=True),
-        inverse,
-        buckets,
+        conv_offsets,
+        conv_uses,
         indices(reads),
         indices(segments),
         indices(np.r_[tokens, reads]),

@@ -43,6 +43,28 @@ class LoopMessage(nn.Module):
         previous: tuple[tuple[torch.Tensor, torch.Tensor], ...],
     ) -> torch.Tensor:
         """Merge ``current`` with the previous pass's exported groups."""
+        if (
+            current.device.type == "npu"
+            and self.internals is None
+            and len(previous) == 2
+            and current.ndim == 2
+            and current.numel()
+            and current.shape[1] <= 1024
+            and all(
+                t.dtype == torch.float32 and t.is_contiguous()
+                for t in (
+                    current,
+                    self.query,
+                    self.gate_bias,
+                    *previous[0],
+                    *previous[1],
+                )
+            )
+        ):
+            from pondera.models._gates_triton import loop_message
+
+            return loop_message(self, current, previous)
+
         with torch.autocast(current.device.type, enabled=False):
             norm_vs = [
                 value.float() * inverse_rms.float().unsqueeze(-1)

@@ -1,6 +1,8 @@
 """Model invariants for causality, shared execution, and packed/cached parity."""
 
+import copy
 import math
+import os
 import unittest
 from importlib.util import find_spec
 
@@ -1215,6 +1217,97 @@ class NPUAttentionTests(unittest.TestCase):
             [11 / 3, 5 / 3, 2 / 3, 3, 1, 2], device=self.device
         )[:, None, None]
         torch.testing.assert_close(v.grad, expected_gradient, rtol=0.01, atol=0.01)
+
+
+@unittest.skipUnless(
+    os.environ.get("TRITON_INTERPRET") == "1" or hasattr(torch, "npu"),
+    "Triton interpreter or Ascend required",
+)
+class TrainingKernelTest(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(173)
+        self.device = "cpu" if os.environ.get("TRITON_INTERPRET") == "1" else "npu"
+
+    def compare(self, actual, expected, inputs, reference, tol):
+        grad = torch.randn_like(expected)
+        got = torch.autograd.grad(actual, inputs, grad.to(self.device))
+        want = torch.autograd.grad(expected, reference, grad)
+        for a, b in zip((actual, *got), (expected, *want), strict=True):
+            err = (a.cpu().float() - b.float()).norm() / b.float().norm().clamp_min(
+                1e-8
+            )
+            self.assertLess(err.item(), tol)
+
+    def test_situ_glu(self):
+        from pondera.models._gates_triton import SiTU
+
+        # Interpreter casts truncate BF16. Check the math separately in FP32.
+        for dtype, tol in [
+            (torch.float32, 1e-5),
+            (torch.bfloat16, 0.03 if self.device == "cpu" else 0.015),
+        ]:
+            ref = [
+                torch.randn(7, 1456, dtype=dtype, requires_grad=True) for _ in range(2)
+            ]
+            args = [x.detach().to(self.device).requires_grad_() for x in ref]
+            self.compare(SiTU.apply(*args), situ_glu(*ref), args, ref, tol)
+
+    def test_loop_message(self):
+        from pondera.models._gates_triton import loop_message
+        from pondera.models.loop_message import LoopMessage
+
+        ref = LoopMessage(704)
+        torch.nn.init.normal_(ref.query)
+        mod = copy.deepcopy(ref).to(self.device)
+        xs = [torch.randn(7, 704, requires_grad=True) for _ in range(3)]
+        args = [x.detach().to(self.device).requires_grad_() for x in xs]
+        for mixed in (False, True):
+            with torch.autocast("cpu", dtype=torch.bfloat16, enabled=mixed):
+                expected = ref(xs[0], tuple(map(summarize, xs[1:])))
+            with torch.autocast(self.device, dtype=torch.bfloat16, enabled=mixed):
+                actual = loop_message(mod, args[0], tuple(map(summarize, args[1:])))
+            self.compare(
+                actual,
+                expected,
+                [*args, *mod.parameters()],
+                [*xs, *ref.parameters()],
+                0.015 if mixed else 1e-4,
+            )
+
+    def test_gated_norm(self):
+        from pondera.models._gates_triton import GatedNorm
+        from pondera.models.softmax import RMSNorm
+
+        norm = RMSNorm(88, eps=1e-5)
+        torch.nn.init.normal_(norm.weight)
+        for dtype, tol in [
+            (torch.float32, 1e-5),
+            (torch.bfloat16, 0.03 if self.device == "cpu" else 0.015),
+        ]:
+            x, g = [
+                torch.randn(7, 8, 88, dtype=dtype, requires_grad=True) for _ in range(2)
+            ]
+            ref = [x, g, norm.weight]
+            args = [v.detach().to(self.device).requires_grad_() for v in ref]
+            self.compare(
+                GatedNorm.apply(*args, norm.eps),
+                (norm(x) * g.sigmoid()).to(dtype),
+                args,
+                ref,
+                tol,
+            )
+
+    def test_depth_read(self):
+        from pondera.models._depth_read_triton import depth_read
+
+        read = DepthRead(704)
+        torch.nn.init.normal_(read.query, std=0.04)
+        values = [torch.randn(7, 704, requires_grad=True) for _ in range(6)]
+        ref = [*values, read.query]
+        args = [v.detach().to(self.device).requires_grad_() for v in ref]
+        expected = read(sum(values), list(map(summarize, values)))
+        actual = len(values) * depth_read(list(map(summarize, args[:-1])), args[-1])
+        self.compare(actual, expected, args, ref, 1e-4)
 
 
 if __name__ == "__main__":
