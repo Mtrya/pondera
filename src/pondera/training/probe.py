@@ -264,10 +264,8 @@ class PuzzleProbe:
                 host_ids = np.asarray(flat, dtype=np.int64)
                 input_ids = torch.as_tensor(host_ids, dtype=torch.long, device=device)
                 options = {}
-                if model.navigation:
-                    options["navigation_reads"] = model.prepare_navigation(
-                        host_ids, boundaries
-                    )
+                if model.needs_tokenizer:
+                    options["host_tokens"] = host_ids
                 with torch.autocast(
                     device_type=device.type,
                     dtype=torch.bfloat16,

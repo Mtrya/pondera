@@ -185,7 +185,9 @@ class _DepthRead(torch.autograd.Function):
             normalizer,
             rows,
             width,
-            triton.next_power_of_2(width),
+            width
+            if output.device.type == "npu" and width == 704
+            else triton.next_power_of_2(width),
             block_rows,
             source_count,
         )
@@ -215,7 +217,9 @@ class _DepthRead(torch.autograd.Function):
             grad_weight_tiles,
             rows,
             width,
-            triton.next_power_of_2(width),
+            width
+            if output.device.type == "npu" and width == 704
+            else triton.next_power_of_2(width),
             block_rows,
             tiles_per_program,
             source_count,

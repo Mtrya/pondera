@@ -5,20 +5,26 @@ from torch import nn
 from torch.nn import functional as F
 
 
+def convolution_step(x, weight, history):
+    window = torch.cat((history, x), dim=0)
+    result = F.silu((window.T.float() * weight.squeeze(1).float()).sum(-1)).unsqueeze(0)
+    return result.to(x.dtype), window[-3:]
+
+
 class CausalConvolution(nn.Conv1d):
     """Four-token depthwise convolution, reset at each document."""
 
     def __init__(self, width):
         super().__init__(width, width, kernel_size=4, groups=width, bias=False)
 
-    def forward(self, x, prepared):
+    def forward(self, x, prepared, *, weight=None):
         cu_cpu, cu_device = prepared
         if x.device.type in ("cuda", "npu"):
             from fla.modules.causal_conv1d import causal_conv1d
 
             output, _ = causal_conv1d(
-                x.unsqueeze(0),
-                self.weight.squeeze(1),
+                (x if weight is None else x.contiguous()).unsqueeze(0),
+                (self.weight if weight is None else weight).squeeze(1),
                 activation="silu",
                 cu_seqlens=cu_device,
                 cu_seqlens_cpu=cu_cpu,
@@ -27,12 +33,21 @@ class CausalConvolution(nn.Conv1d):
         pieces = []
         for start, stop in zip(cu_cpu[:-1].tolist(), cu_cpu[1:].tolist()):
             doc = F.pad(x[start:stop].T.unsqueeze(0), (3, 0))
-            pieces.append(F.silu(super().forward(doc)).squeeze(0).T)
+            vector = (
+                super().forward(doc)
+                if weight is None
+                else F.conv1d(doc, weight, groups=x.shape[-1])
+            )
+            pieces.append(F.silu(vector).squeeze(0).T)
         return torch.cat(pieces)
 
-    def forward_cached(self, x, prepared, cache=None):
+    def forward_cached(self, x, prepared, cache=None, *, weight=None):
         if cache is None:
-            result = self(x, prepared)
+            result = (
+                self(x, prepared)
+                if weight is None
+                else self(x, prepared, weight=weight)
+            )
             tail = x[-3:]
             # Keep the tail without retaining the full prefill projection.
             history = (
@@ -41,9 +56,9 @@ class CausalConvolution(nn.Conv1d):
                 else tail.clone()
             )
         else:
-            window = torch.cat((cache, x), dim=0)
-            result = F.silu((window.T * self.weight.squeeze(1)).sum(-1)).unsqueeze(0)
-            history = window[-3:]
+            result, history = convolution_step(
+                x, self.weight if weight is None else weight, cache
+            )
         return result, history
 
 

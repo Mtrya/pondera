@@ -23,6 +23,17 @@ class RMSNorm(nn.Module):
 
 def situ_glu(gate, up):
     """SiTU-GLU: (4·tanh(g/4) ⊙ σ(g)) ⊙ (25·tanh(u/25)), |output| ≤ 100."""
+    if (
+        gate.device.type == "npu"
+        and gate.dtype == up.dtype == torch.bfloat16
+        and gate.is_contiguous()
+        and up.is_contiguous()
+        and gate.shape == up.shape
+        and gate.numel()
+    ):
+        from pondera.models._gates_triton import SiTU
+
+        return SiTU.apply(gate, up)
     return (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (
         25.0 * torch.tanh(up / 25.0)
     )
@@ -135,20 +146,19 @@ class CausalSelfAttention(nn.Module):
         self.k = nn.Linear(hidden_size, num_kv_heads * self.head_dim, bias=False)
         self.v = nn.Linear(hidden_size, num_kv_heads * self.head_dim, bias=False)
         self.o = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.internals = None
+        self.internals_name = "lay?"
 
-    def _project(self, x, *, value_input=None):
+    def _project(self, x):
         shape = (x.shape[0], self.num_kv_heads, self.head_dim)
         return (
             self.q(x).view(x.shape[0], self.num_heads, self.head_dim),
             self.k(x).view(shape),
-            self.v(x if value_input is None else value_input).view(shape),
+            self.v(x).view(shape),
         )
 
     def forward(self, x, prepared):
         q, k, v = self._project(x)
-        return self.attend_projected(q, k, v, prepared)
-
-    def attend_projected(self, q, k, v, prepared):
         cu_seqlens, maximum, ends = prepared
         return self.o(
             varlen_attention(
@@ -157,16 +167,16 @@ class CausalSelfAttention(nn.Module):
         )
 
     def forward_cached(self, x, cu_seqlens, cache=None):
-        """One full sequence or an incremental step; cache is per-layer (k, v)."""
+        """One document or an incremental step, with a separate cache per layer."""
         q, k, v = self._project(x)
-        return self.attend_projected_cached(q, k, v, cu_seqlens, cache)
-
-    def attend_projected_cached(self, q, k, v, cu_seqlens, cache):
         if cache is None:
-            return self.attend_projected(q, k, v, self.prepare(cu_seqlens, q.device)), (
-                k,
-                v,
+            cu, maximum, ends = self.prepare(cu_seqlens, q.device)
+            out = self.o(
+                varlen_attention(
+                    q, k, v, cu, max_seqlen=maximum, sequence_ends=ends
+                ).flatten(1)
             )
+            return out, (k, v)
         if q.shape[0] != 1:
             raise ValueError("Cached softmax decoding consumes one new token")
         k = torch.cat([cache[0], k], dim=0)

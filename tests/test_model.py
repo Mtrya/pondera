@@ -1,20 +1,42 @@
 """Model invariants for causality, shared execution, and packed/cached parity."""
 
+import copy
 import math
+import os
 import unittest
 from importlib.util import find_spec
 
 import torch
 
+from pondera.chess import _rules as rules
+from pondera.chess.codec import encode_board
+from pondera.chess.merge import MergeDictionary
+from pondera.chess.vocabulary import (
+    BACK,
+    BOARD,
+    CHESS_VOCAB_SIZE,
+    DEPTH,
+    END,
+    FINAL,
+    MOVE,
+    REPETITION,
+    RESET,
+    UCI_MOVE_TO_IDX,
+    VALUE,
+)
 from pondera.models import PonderaModel
 from pondera.models.block_attn_res import DepthRead, summarize
-from pondera.models.internals import Internals, attach, detach
+from pondera.models.config import validate_model_config
+from pondera.models.delta import KimiDeltaAttention, delta_attention
+from pondera.models.internals import Internals, attach, dashboard, detach
+from pondera.models.navigation import navigation_table
 from pondera.models.softmax import (
     CausalSelfAttention,
     eager_varlen_attention,
     situ_glu,
     varlen_attention,
 )
+from pondera.models.stack_topology import prepare_stack_kda
 from pondera.training.muon import split_parameters
 
 MODEL = dict(
@@ -28,7 +50,7 @@ MODEL = dict(
                 {"attention": "kda", "group_end": True},
             ],
         },
-        {"blocks": [{"attention": "softmax", "value_source": "token_embedding"}]},
+        {"blocks": [{"attention": "softmax"}]},
     ],
     block_attn_res=True,
     hidden_size=32,
@@ -536,6 +558,298 @@ class LoopExecutionTests(unittest.TestCase):
                     )
 
 
+def stack_trace():
+    def move(uci):
+        return MOVE + UCI_MOVE_TO_IDX[uci]
+
+    board = rules.Board()
+    tokens = [BOARD, *encode_board(board.fen()).tolist()]
+    root = tuple(range(len(tokens)))
+    paths = [root[: t + 1] for t in root]
+    reads, positions = set(), {}
+    dictionary = MergeDictionary(
+        [
+            (move("d2d4"), move("d7d5")),
+            (REPETITION, move("e7e5")),
+            (BACK, move("c7c5")),
+            (RESET, move("d2d4")),
+        ]
+    )
+
+    def token(name, atom, prefix, *, read=False):
+        index = len(tokens)
+        positions[name] = index
+        tokens.append(atom)
+        path = prefix if read else (*prefix, index)
+        paths.append(path)
+        if read:
+            reads.add(index)
+        return path
+
+    token("depth", DEPTH, root, read=True)
+    e4 = token("e4", move("e2e4"), root)
+    board.push_uci("e2e4")
+    e4 = token("board", BOARD, e4)
+    for i, atom in enumerate(encode_board(board.fen()).tolist()[:-1]):
+        e4 = token(f"board_{i}", atom, e4)
+    token("board_move", dictionary.token_id(1), e4)
+    token("back_after_board_move", BACK, e4, read=True)
+    e5 = token("e5", move("e7e5"), e4)
+    nf3 = token("nf3", move("g1f3"), e5)
+    token("value", VALUE + 2, nf3)
+    token("back_to_e5", BACK, e5, read=True)
+    c5 = token("c5", dictionary.token_id(2), e4)
+    token("c5_value", VALUE + 3, c5)
+    token("reset_move", dictionary.token_id(3), root)
+    token("reset", RESET, root, read=True)
+    for i in range(7):
+        token(f"reset_{i}", RESET, root, read=True)
+    d4_d5 = token("composite", dictionary.token_id(0), root)
+    token("composite_value", VALUE + 4, d4_d5)
+    token("back_to_d4", BACK, d4_d5, read=True)
+    token("back_to_root", BACK, root, read=True)
+    token("root_nf3", move("g1f3"), root)
+    final = token("final", FINAL, root)
+    decision = token("decision", move("e2e4"), final)
+    evaluation = token("evaluation", VALUE + 5, decision)
+    pv = token("pv_e5", move("e7e5"), evaluation)
+    pv = token("pv_nf3", move("g1f3"), pv)
+    token("end", END, pv)
+    return torch.tensor(tokens), dictionary, paths, reads, positions
+
+
+class StackTopologyTests(unittest.TestCase):
+    def setUp(self):
+        torch.set_num_threads(1)
+        torch.manual_seed(42)
+        self.ids, self.dictionary, self.paths, self.reads, self.positions = (
+            stack_trace()
+        )
+        self.table = navigation_table(self.dictionary)
+
+    def test_stack_kda_matches_chronological_active_paths_and_gradients(self):
+        x = torch.randn(len(self.ids), 8)
+        boundaries = [0, len(x)]
+        plan = prepare_stack_kda(self.ids.tolist(), boundaries, self.table, x.device)
+        stack = KimiDeltaAttention(8, 2, 1, stack_heads=2)
+        chron = KimiDeltaAttention(8, 2, 1)
+        chron.load_state_dict(stack.state_dict(), strict=True)
+        actual = stack(x, stack.prepare(boundaries, x.device), stack_plan=plan)
+        expected = self.chronological_kda(chron, x)
+        torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
+
+        upstream = torch.randn_like(actual)
+        actual.backward(upstream)
+        expected.backward(upstream)
+        for (name, param), reference in zip(
+            stack.named_parameters(), chron.parameters(), strict=True
+        ):
+            torch.testing.assert_close(
+                param.grad,
+                reference.grad,
+                rtol=2e-4,
+                atol=2e-5,
+                msg=lambda message: f"{name}: {message}",
+            )
+
+    def chronological_kda(self, chron, x):
+        outputs = []
+        for t, path in enumerate(self.paths):
+            prefix = x[list(path)]
+            cu = [0, len(prefix)]
+            if t not in self.reads:
+                outputs.append(chron(prefix, chron.prepare(cu, x.device))[-1:])
+                continue
+            _, (state, _) = chron.forward_cached(prefix, cu)
+            sequence = torch.cat((prefix, x[t : t + 1]))
+            vectors = chron._project(
+                sequence, chron.prepare([0, len(sequence)], x.device)
+            )
+            q, *_ = chron._memory_inputs(vectors, sequence)
+            q = q[-1:]
+            # Zero decay and a zero write gate make ordinary KDA read the restored state.
+            zero = torch.zeros_like(q)
+            memory, _ = delta_attention(
+                q,
+                zero,
+                zero,
+                zero,
+                zero[..., 0],
+                chron.prepare([0, 1], x.device),
+                cache=state,
+            )
+            outputs.append(chron._output(x[t : t + 1], memory))
+        return torch.cat(outputs)
+
+    @torch.no_grad()
+    def test_topology_cached_packed_and_causal_model_execution(self):
+        ids = self.ids
+        length = len(ids)
+        other = torch.tensor([3, 1, 4, BACK, FINAL])
+        packed = torch.cat((ids, other))
+        cu = [0, length, len(packed)]
+        for stack_heads, navigation in ((2, False), (2, True), (4, True)):
+            with self.subTest(stack_heads=stack_heads, navigation=navigation):
+                model = PonderaModel(
+                    **{
+                        **MODEL,
+                        "vocab_size": CHESS_VOCAB_SIZE + len(self.dictionary),
+                        "kda_stack_heads": stack_heads,
+                        "segments": [
+                            MODEL["segments"][0],
+                            {
+                                "repeat": 2,
+                                "blocks": [
+                                    "kda",
+                                    {
+                                        "attention": "softmax",
+                                        "group_end": True,
+                                        "navigation": navigation,
+                                    },
+                                ],
+                            },
+                        ],
+                    }
+                ).eval()
+                model.bind_tokenizer(self.dictionary)
+                for read in model.navigation.values():
+                    read.query.normal_(std=0.2)
+                actual = model(packed, cu, host_tokens=packed.numpy())
+                full = model(ids, [0, length])
+                separate = torch.cat((full, model(other, [0, len(other)])))
+                torch.testing.assert_close(actual, separate, rtol=2e-5, atol=4e-6)
+
+                cut = self.positions["c5"]
+                changed = packed.clone()
+                changed[cut:length] = FINAL
+                changed[length:] = VALUE
+                altered = model(changed, cu)
+                torch.testing.assert_close(
+                    actual[:cut], altered[:cut], rtol=2e-5, atol=4e-6
+                )
+                changed[length:] = other
+                torch.testing.assert_close(
+                    actual[length:], model(changed, cu)[length:], rtol=0, atol=0
+                )
+
+                for start in (
+                    1,
+                    self.positions["board"] + 1,
+                    self.positions["board_move"] + 1,
+                    self.positions["composite"] + 1,
+                ):
+                    prefix, cache = model.forward_cached(ids[:start], [0, start])
+                    steps = [prefix]
+                    for index in range(start, length):
+                        step, cache = model.forward_cached(
+                            ids[index : index + 1],
+                            [0, index + 1],
+                            cache,
+                            host_tokens=ids[index : index + 1].tolist(),
+                        )
+                        steps.append(step)
+                    torch.testing.assert_close(
+                        torch.cat(steps), full, rtol=3e-5, atol=1e-5
+                    )
+
+                pop = self.positions["back_to_d4"]
+                _, cache = model.forward_cached(ids[:pop], [0, pop])
+                model.forward_cached(ids[pop : pop + 1], [0, pop + 1], cache)
+                alternative = torch.tensor([VALUE])
+                from_saved, _ = model.forward_cached(alternative, [0, pop + 1], cache)
+                alternative_full = model(
+                    torch.cat((ids[:pop], alternative)), [0, pop + 1]
+                )
+                torch.testing.assert_close(
+                    from_saved, alternative_full[-1:], rtol=3e-5, atol=5e-6
+                )
+
+    def test_host_tokens_must_match_packed_input(self):
+        model = PonderaModel(
+            **{
+                **MODEL,
+                "vocab_size": CHESS_VOCAB_SIZE + len(self.dictionary),
+                "kda_stack_heads": 2,
+            }
+        )
+        model.bind_tokenizer(self.dictionary)
+        for size in (1, 3):
+            with self.assertRaises(ValueError):
+                model(self.ids[:2], [0, 2], host_tokens=self.ids[:size])
+
+    def test_topology_validation(self):
+        config = {key: value for key, value in MODEL.items() if key != "vocab_size"}
+        for heads in (-1, config["num_heads"] + 1, True):
+            with self.subTest(kda_stack_heads=heads), self.assertRaises(ValueError):
+                validate_model_config({**config, "kda_stack_heads": heads})
+
+    def test_explicitly_disabled_options_match_omitted_options_bitwise(self):
+        default = PonderaModel(**MODEL)
+        disabled = PonderaModel(**{**MODEL, "kda_stack_heads": 0})
+        disabled.load_state_dict(default.state_dict(), strict=True)
+        ids, cu = packed_ids()
+        expected, actual = default(ids, cu), disabled(ids, cu)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        expected.sum().backward()
+        actual.sum().backward()
+        for left, right in zip(
+            default.parameters(), disabled.parameters(), strict=True
+        ):
+            torch.testing.assert_close(left.grad, right.grad, rtol=0, atol=0)
+
+    @torch.no_grad()
+    def test_topology_internals_and_dashboard_metrics(self):
+        model = PonderaModel(
+            **{
+                **MODEL,
+                "vocab_size": CHESS_VOCAB_SIZE + len(self.dictionary),
+                "kda_stack_heads": 2,
+                "segments": [
+                    MODEL["segments"][0],
+                    {
+                        "repeat": 2,
+                        "blocks": [
+                            "kda",
+                            {
+                                "attention": "softmax",
+                                "group_end": True,
+                            },
+                        ],
+                    },
+                ],
+            }
+        ).eval()
+        model.bind_tokenizer(self.dictionary)
+        internals = Internals()
+        attach(model, internals)
+        try:
+            model(self.ids, [0, len(self.ids)], host_tokens=self.ids.numpy())
+        finally:
+            detach(model)
+        metrics = internals.report()
+        for suffix in (
+            "kda/lay01/pass1/stack_beta",
+            "kda/lay01/pass1/chron_beta",
+            "kda/lay01/pass1/stack_retention",
+            "kda/lay01/pass1/chron_retention",
+            "kda/lay01/pass1/stack_gate",
+            "kda/lay01/pass1/chron_gate",
+            "kda/lay01/pass1/stack_rms",
+            "kda/lay01/pass1/chron_rms",
+            "kda/lay01/pass1/stack_read_rms",
+        ):
+            self.assertIn(suffix, metrics)
+        panel = dashboard({"metrics": metrics})
+        for key in (
+            "internal/stack_kda/stack_gate",
+            "internal/stack_kda/chron_gate",
+            "internal/stack_kda/stack_retention",
+            "internal/stack_kda/chron_retention",
+            "internal/stack_kda/stack_read_rms",
+        ):
+            self.assertIn(key, panel)
+
+
 class NPUAttentionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -551,6 +865,23 @@ class NPUAttentionTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(1)
         torch.manual_seed(640)
+
+    def test_loop_message_with_shared_inverse_rms(self):
+        from pondera.models.loop_message import LoopMessage
+
+        module = LoopMessage(32).to(self.device)
+        current, a, b = torch.randn(3, 5, 32, device=self.device).unbind()
+        scale = torch.ones(1, device=self.device, requires_grad=True)
+        shared = module(current, ((a, scale), (b, scale)))
+        rows = scale.expand(5).contiguous()
+        expanded = module(current, ((a, rows), (b, rows)))
+        torch.testing.assert_close(shared, expanded, atol=1e-5, rtol=1e-4)
+        torch.testing.assert_close(
+            torch.autograd.grad(shared.sum(), scale),
+            torch.autograd.grad(expanded.sum(), scale),
+            atol=1e-5,
+            rtol=1e-4,
+        )
 
     def test_fused_gqa_forward_gradients_and_isolation(self):
         cu = torch.tensor([0, 1, 4, 21, 150], dtype=torch.int32)
@@ -616,6 +947,98 @@ class NPUAttentionTests(unittest.TestCase):
             [11 / 3, 5 / 3, 2 / 3, 3, 1, 2], device=self.device
         )[:, None, None]
         torch.testing.assert_close(v.grad, expected_gradient, rtol=0.01, atol=0.01)
+
+
+@unittest.skipUnless(
+    os.environ.get("TRITON_INTERPRET") == "1"
+    or (hasattr(torch, "npu") and torch.npu.is_available()),
+    "Triton interpreter or Ascend required",
+)
+class TrainingKernelTest(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(173)
+        self.device = "cpu" if os.environ.get("TRITON_INTERPRET") == "1" else "npu"
+
+    def compare(self, actual, expected, inputs, reference, tol):
+        grad = torch.randn_like(expected)
+        got = torch.autograd.grad(actual, inputs, grad.to(self.device))
+        want = torch.autograd.grad(expected, reference, grad)
+        for a, b in zip((actual, *got), (expected, *want), strict=True):
+            err = (a.cpu().float() - b.float()).norm() / b.float().norm().clamp_min(
+                1e-8
+            )
+            self.assertLess(err.item(), tol)
+
+    def test_situ_glu(self):
+        from pondera.models._gates_triton import SiTU
+
+        # Interpreter casts truncate BF16. Check the math separately in FP32.
+        for dtype, tol in [
+            (torch.float32, 1e-5),
+            (torch.bfloat16, 0.03 if self.device == "cpu" else 0.015),
+        ]:
+            ref = [
+                torch.randn(7, 1456, dtype=dtype, requires_grad=True) for _ in range(2)
+            ]
+            args = [x.detach().to(self.device).requires_grad_() for x in ref]
+            self.compare(SiTU.apply(*args), situ_glu(*ref), args, ref, tol)
+
+    def test_loop_message(self):
+        from pondera.models._gates_triton import loop_message
+        from pondera.models.loop_message import LoopMessage
+
+        ref = LoopMessage(704)
+        torch.nn.init.normal_(ref.query)
+        mod = copy.deepcopy(ref).to(self.device)
+        xs = [torch.randn(7, 704, requires_grad=True) for _ in range(3)]
+        args = [x.detach().to(self.device).requires_grad_() for x in xs]
+        for mixed in (False, True):
+            with torch.autocast("cpu", dtype=torch.bfloat16, enabled=mixed):
+                expected = ref(xs[0], tuple(map(summarize, xs[1:])))
+            with torch.autocast(self.device, dtype=torch.bfloat16, enabled=mixed):
+                actual = loop_message(mod, args[0], tuple(map(summarize, args[1:])))
+            self.compare(
+                actual,
+                expected,
+                [*args, *mod.parameters()],
+                [*xs, *ref.parameters()],
+                0.015 if mixed else 1e-4,
+            )
+
+    def test_gated_norm(self):
+        from pondera.models._gates_triton import GatedNorm
+        from pondera.models.softmax import RMSNorm
+
+        norm = RMSNorm(88, eps=1e-5)
+        torch.nn.init.normal_(norm.weight)
+        for dtype, tol in [
+            (torch.float32, 1e-5),
+            (torch.bfloat16, 0.03 if self.device == "cpu" else 0.015),
+        ]:
+            x, g = [
+                torch.randn(7, 8, 88, dtype=dtype, requires_grad=True) for _ in range(2)
+            ]
+            ref = [x, g, norm.weight]
+            args = [v.detach().to(self.device).requires_grad_() for v in ref]
+            self.compare(
+                GatedNorm.apply(*args, norm.eps),
+                (norm(x) * g.sigmoid()).to(dtype),
+                args,
+                ref,
+                tol,
+            )
+
+    def test_depth_read(self):
+        from pondera.models._depth_read_triton import depth_read
+
+        read = DepthRead(704)
+        torch.nn.init.normal_(read.query, std=0.04)
+        values = [torch.randn(7, 704, requires_grad=True) for _ in range(6)]
+        ref = [*values, read.query]
+        args = [v.detach().to(self.device).requires_grad_() for v in ref]
+        expected = read(sum(values), list(map(summarize, values)))
+        actual = len(values) * depth_read(list(map(summarize, args[:-1])), args[-1])
+        self.compare(actual, expected, args, ref, 1e-4)
 
 
 if __name__ == "__main__":

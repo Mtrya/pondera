@@ -106,10 +106,8 @@ def _forward(model, batch):
     raw_model = _module(model)
     device_type = raw_model.token_embedding.weight.device.type
     options = {}
-    if raw_model.navigation and "host_input_ids" in batch:
-        options["navigation_reads"] = raw_model.prepare_navigation(
-            batch["host_input_ids"], batch["cu_seqlens"]
-        )
+    if raw_model.needs_tokenizer and "host_input_ids" in batch:
+        options["host_tokens"] = batch["host_input_ids"]
     with torch.autocast(
         device_type=device_type,
         dtype=torch.bfloat16,
@@ -123,6 +121,7 @@ def _loss(model, batch):
         # An idle rank participates in DDP with zero gradient and no presented tokens.
         moved = {
             "input_ids": batch["input_ids"].new_zeros(1),
+            "host_input_ids": [0],
             "cu_seqlens": [0, 1],
         }
         return _forward(model, moved).float().sum() * 0.0, 0
@@ -382,7 +381,7 @@ def train(
         dist.barrier()
     documents = PackedDocuments(packed_dir)
     dictionary = MergeDictionary(documents.manifest.get("merge_entries", ()))
-    if model.navigation:
+    if model.needs_tokenizer:
         model.bind_tokenizer(dictionary)
     probe = PuzzleProbe.from_file(probe_puzzles) if probe_puzzles is not None else None
     cap = (

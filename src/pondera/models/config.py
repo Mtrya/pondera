@@ -8,7 +8,6 @@ class BlockConfig:
     attention: str
     group_end: bool = False
     navigation: bool = False
-    value_source: str = "hidden"
 
 
 @dataclass(frozen=True)
@@ -23,6 +22,7 @@ MODEL_SETTINGS = {
     "segments",
     "block_attn_res",
     "factorized_move_head",
+    "kda_stack_heads",
     "loop_gate_rank",
 }
 
@@ -52,20 +52,16 @@ def _parse_block(block):
     if (
         not isinstance(block, dict)
         or "attention" not in block
-        or set(block) - {"attention", "group_end", "navigation", "value_source"}
+        or set(block) - {"attention", "group_end", "navigation"}
     ):
         raise ValueError(
-            "A block requires attention and accepts group_end, navigation, and value_source"
+            "A block requires attention and accepts group_end and navigation"
         )
     result = BlockConfig(**block)
     if result.attention not in ("kda", "softmax"):
         raise ValueError("Block attention must be kda or softmax")
     if type(result.group_end) is not bool or type(result.navigation) is not bool:
         raise ValueError("Block group_end and navigation must be booleans")
-    if result.value_source not in ("hidden", "token_embedding"):
-        raise ValueError("Block value_source must be hidden or token_embedding")
-    if result.value_source == "token_embedding" and result.attention != "softmax":
-        raise ValueError("token_embedding values require a softmax block")
     return result
 
 
@@ -90,4 +86,9 @@ def validate_model_config(config):
         rank = config["loop_gate_rank"]
         if type(rank) is not int or rank < 1:
             raise ValueError("[model] loop_gate_rank must be a positive integer")
+    stack_heads = config.get("kda_stack_heads", 0)
+    if type(stack_heads) is not int or not 0 <= stack_heads <= config["num_heads"]:
+        raise ValueError(
+            "[model] kda_stack_heads must be an integer from 0 to num_heads"
+        )
     return _parse_segments(config.get("segments"))

@@ -250,7 +250,7 @@ repeat = 2
 blocks = ["kda", {{ attention = "softmax", navigation = true, group_end = true }}]
 
 [[model.segments]]
-blocks = [{{ attention = "softmax", value_source = "token_embedding", group_end = true }}]
+blocks = [{{ attention = "softmax", group_end = true }}]
 
 [training]
 seed = 11
