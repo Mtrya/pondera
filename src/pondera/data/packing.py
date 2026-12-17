@@ -196,3 +196,31 @@ def packed_batches(
         documents, indices, seed, budget, start_document, presentations
     ):
         yield assemble_batch(documents, batch, epoch=epoch)
+
+
+def balance_packs(lengths, packs, budget):
+    """Reassign only the current update's documents, longest first.
+
+    Leave room for the serial state scan of the longest document in each
+    pack. If greedy placement gets stuck, the original grouping always fits.
+    """
+    if len(packs) < 2:
+        return packs
+    result = [[] for _ in packs]
+    load = [0] * len(packs)
+    tokens = [0] * len(packs)
+    for index in sorted(
+        chain.from_iterable(packs), key=lengths.__getitem__, reverse=True
+    ):
+        size = int(lengths[index])
+        rank = min(range(len(packs)), key=load.__getitem__)
+        if tokens[rank] + size > budget:
+            rank = min(range(len(packs)), key=tokens.__getitem__)
+            if tokens[rank] + size > budget:
+                return packs
+        if not result[rank]:
+            load[rank] = size // 2
+        result[rank].append(index)
+        tokens[rank] += size
+        load[rank] += size
+    return result

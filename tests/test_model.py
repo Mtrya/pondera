@@ -29,6 +29,7 @@ from pondera.models.block_attn_res import DepthRead, summarize
 from pondera.models.config import validate_model_config
 from pondera.models.delta import KimiDeltaAttention, delta_attention
 from pondera.models.internals import Internals, attach, dashboard, detach
+from pondera.models.move_head import FactorizedMoveHead, linear_cross_entropy
 from pondera.models.navigation import navigation_table
 from pondera.models.softmax import (
     CausalSelfAttention,
@@ -173,6 +174,35 @@ class ModelTests(unittest.TestCase):
                 ]
             )
         torch.testing.assert_close(packed, separate, rtol=1e-5, atol=3e-6)
+
+    def test_chunked_move_loss_and_gradients(self):
+        head = FactorizedMoveHead(8, CHESS_VOCAB_SIZE)
+        hidden = torch.randn(4103, 8, requires_grad=True)
+        labels = torch.randint(CHESS_VOCAB_SIZE, (len(hidden),))
+        labels[::3] = -100
+        inputs = (hidden, *head.parameters())
+        expected = torch.nn.functional.cross_entropy(head(hidden), labels)
+        actual = linear_cross_entropy(head, hidden, labels)
+        torch.testing.assert_close(actual, expected)
+        for a, b in zip(
+            torch.autograd.grad(actual, inputs),
+            torch.autograd.grad(expected, inputs),
+            strict=True,
+        ):
+            torch.testing.assert_close(a, b)
+
+    def test_forward_with_labels(self):
+        model = PonderaModel(**MODEL)
+        ids, cu = packed_ids()
+        labels = ids.roll(-1)
+        labels[cu[1:] - 1] = -100
+        expected = torch.nn.functional.cross_entropy(model(ids, cu), labels)
+        torch.testing.assert_close(model(ids, cu, labels=labels), expected)
+        loss = model(ids, cu, labels=torch.full_like(labels, -100))
+        self.assertEqual(loss.item(), 0)
+        loss.backward()
+        for parameter in model.parameters():
+            self.assertEqual(parameter.grad.count_nonzero().item(), 0)
 
     def test_activation_checkpointing_preserves_logits_and_gradients(self):
         ids, cu = packed_ids()
@@ -1009,24 +1039,26 @@ class TrainingKernelTest(unittest.TestCase):
         from pondera.models._gates_triton import GatedNorm
         from pondera.models.softmax import RMSNorm
 
-        norm = RMSNorm(88, eps=1e-5)
-        torch.nn.init.normal_(norm.weight)
-        for dtype, tol in [
-            (torch.float32, 1e-5),
-            (torch.bfloat16, 0.03 if self.device == "cpu" else 0.015),
-        ]:
-            x, g = [
-                torch.randn(7, 8, 88, dtype=dtype, requires_grad=True) for _ in range(2)
-            ]
-            ref = [x, g, norm.weight]
-            args = [v.detach().to(self.device).requires_grad_() for v in ref]
-            self.compare(
-                GatedNorm.apply(*args, norm.eps),
-                (norm(x) * g.sigmoid()).to(dtype),
-                args,
-                ref,
-                tol,
-            )
+        for width in (64, 88, 256):
+            norm = RMSNorm(width, eps=1e-5)
+            torch.nn.init.normal_(norm.weight)
+            for dtype, tol in [
+                (torch.float32, 1e-5),
+                (torch.bfloat16, 0.03 if self.device == "cpu" else 0.015),
+            ]:
+                x, g = [
+                    torch.randn(7, 8, width, dtype=dtype, requires_grad=True)
+                    for _ in range(2)
+                ]
+                ref = [x, g, norm.weight]
+                args = [v.detach().to(self.device).requires_grad_() for v in ref]
+                self.compare(
+                    GatedNorm.apply(*args, norm.eps),
+                    (norm(x) * g.sigmoid()).to(dtype),
+                    args,
+                    ref,
+                    tol,
+                )
 
     def test_depth_read(self):
         from pondera.models._depth_read_triton import depth_read

@@ -110,6 +110,23 @@ class StackKdaPlan:
     child_offsets: torch.Tensor
     children: torch.Tensor
 
+    def to(self, device):
+        ranges = (
+            torch.cat(self.waves).to(device, non_blocking=True) if self.waves else None
+        )
+        return StackKdaPlan(
+            **{
+                name: value.to(device, non_blocking=True)
+                if isinstance(value, torch.Tensor)
+                else value
+                for name, value in vars(self).items()
+                if name != "waves"
+            },
+            waves=ranges.split(list(map(len, self.waves)))
+            if ranges is not None
+            else (),
+        )
+
 
 def _stack_links(tokens, start, stop, table, cursor):
     return (cursor.consume(t, table[int(tokens[t])]) for t in range(start, stop))

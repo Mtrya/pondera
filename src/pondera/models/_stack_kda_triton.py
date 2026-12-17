@@ -206,10 +206,15 @@ def _launch(inputs, plan, out, bank, residual=None, grad_bank=None):
     backward = residual is None
     bv = min(32, triton.next_power_of_2(d))
     bk = triton.next_power_of_2(d)
-    if out.device.type == "npu" and d == 88:
+    if out.device.type == "npu" and d == 64:
+        bk, bv = 64, 64
+    elif out.device.type == "npu" and d == 88:
         # Ascend supports non-power-of-two tiles. Keep the padded key
         # reduction in forward to preserve its FP32 summation order.
         bk, bv = (88 if backward else 128), 48
+    elif out.device.type == "npu" and d == 128:
+        # The backward state and adjoint need smaller tiles to fit in UB.
+        bk, bv = 128, 32 if backward else 64
     tiles = triton.cdiv(d, bv)
     groups = len(plan.groups) - 1
     extra = [bank] * 8
@@ -358,7 +363,7 @@ class _StackConvolution(torch.autograd.Function):
         n, c = raw.shape
         out = torch.empty_like(raw)
         pre = raw.new_empty(raw.shape, dtype=torch.float32)
-        ctx.block = 528 if raw.device.type == "npu" and c == 528 else 256
+        ctx.block = c if raw.device.type == "npu" and c <= 576 and c % 16 == 0 else 256
         ctx.grid = (triton.cdiv(n, 8) * triton.cdiv(c, ctx.block),)
         weight = weight.T.contiguous()
         _taps[ctx.grid](

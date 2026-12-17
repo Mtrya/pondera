@@ -1,11 +1,11 @@
 [model]
-hidden_size = 704
-intermediate_size = 1456
-num_heads = 8
-num_kv_heads = 2
+hidden_size = 768
+intermediate_size = 1280
+num_heads = 12
+num_kv_heads = 3
 factorized_move_head = true
 block_attn_res = true
-kda_stack_heads = 2
+kda_stack_heads = 3
 loop_gate_rank = 16
 
 [[model.segments]]

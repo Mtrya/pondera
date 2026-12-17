@@ -24,6 +24,7 @@ from pondera.data.packing import (
     PACKED_FORMAT_VERSION,
     PackedDocuments,
     assemble_batch,
+    balance_packs,
     pack_batches,
     packed_batch_indices,
     packed_batches,
@@ -34,6 +35,16 @@ from pondera.data.tokenize import encode_dataset
 
 
 class PackPlanTests(unittest.TestCase):
+    def test_balancing_preserves_whole_presentations_and_capacity(self):
+        lengths = [8, 2, 5, 2, 1]
+        packs = [[0, 1], [2, 3, 4], [1, 3]]
+        balanced = balance_packs(lengths, packs, 10)
+        self.assertEqual(len(balanced), len(packs))
+        self.assertCountEqual(sum(balanced, []), sum(packs, []))
+        totals = [sum(lengths[i] for i in pack) for pack in balanced]
+        self.assertLessEqual(max(totals), 10)
+        self.assertLess(max(totals) - min(totals), 6)
+
     def test_greedy_whole_document_packing(self):
         # Hand-derived: close before the next document would overflow budget 6.
         self.assertEqual(

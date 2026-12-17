@@ -8,7 +8,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from pondera.models.memory import RecurrentAttention, convolution_step
+from pondera.models.memory import RecurrentAttention
 from pondera.models.softmax import RMSNorm
 from pondera.models.stack_topology import StackCursor, prepare_stack_kda_prefill
 
@@ -50,9 +50,25 @@ def delta_attention(
     output_final_state=False,
     *,
     stack_step=False,
+    disable_recompute=False,
 ):
     """Run KDA over packed documents or a cached token."""
-    cu_cpu, cu_device = prepared
+    cu_cpu, cu_device, chunks = prepared
+    if (
+        chunks is not None
+        and torch.is_grad_enabled()
+        and not stack_step
+        and cache is None
+        and not output_final_state
+        and q.shape[-1] == 64
+        and all(x.is_contiguous() for x in (q, k, v, g, beta))
+        and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and g.dtype == beta.dtype == torch.float32
+        and 0 < 2 * len(chunks[0]) * q.shape[1] <= 65535
+    ):
+        from pondera.models._chunk_kda_triton import chunk_kda
+
+        return chunk_kda(q, k, v, g, beta, chunks, disable_recompute), None
     # FLA recurrent decode is inference-only. Keep differentiable single-step
     # stack writes on the FP32 recurrence, even on accelerators.
     if q.device.type in ("cuda", "npu") and not (
@@ -67,7 +83,11 @@ def delta_attention(
             not torch.is_grad_enabled()
             and (cache is not None or q.dtype == torch.float32)
         )
-        options = {} if incremental else {"cu_seqlens_cpu": cu_cpu}
+        options = (
+            {}
+            if incremental
+            else {"cu_seqlens_cpu": cu_cpu, "disable_recompute": disable_recompute}
+        )
         output, state = (fused_recurrent_kda if incremental else chunk_kda)(
             q=q.unsqueeze(0),
             k=k.unsqueeze(0),
@@ -210,7 +230,9 @@ class KimiDeltaAttention(RecurrentAttention):
             strict=True,
         )
 
-    def _chron_memory(self, inputs, prepared, state=None, save=False):
+    def _chron_memory(
+        self, inputs, prepared, state=None, save=False, *, disable_recompute=False
+    ):
         if not self.chron_heads:
             return inputs[2][:, :0], None
         return delta_attention(
@@ -218,6 +240,7 @@ class KimiDeltaAttention(RecurrentAttention):
             prepared,
             state,
             save,
+            disable_recompute=disable_recompute,
         )
 
     def _stack_read(self, q, state):
@@ -294,8 +317,7 @@ class KimiDeltaAttention(RecurrentAttention):
             return super().forward(x, prepared)
         if not len(x):
             return self._output(x, x.reshape(0, self.num_heads, self.head_dim))
-        vectors, _, _ = self._project_stack(x, prepared, stack_plan)
-        chron_inputs, stack_inputs = self._split_memory_inputs(vectors, x)
+        chron_inputs, stack_inputs = self.project_memory(x, prepared, stack_plan)
         chron, _ = self._chron_memory(chron_inputs, prepared)
         stack, _ = self._stack_memory(stack_inputs, stack_plan)
         if self.internals is not None:
@@ -304,6 +326,40 @@ class KimiDeltaAttention(RecurrentAttention):
             if self.chron_heads:
                 self.internals.rms(f"{name}/chron_rms", chron)
         return self._output(x, torch.cat((chron, stack), dim=1))
+
+    def project_memory(self, x, prepared, stack_plan):
+        vectors, _, _ = self._project_stack(x, prepared, stack_plan)
+        return tuple(self._split_memory_inputs(vectors, x))
+
+    def checkpointed_memory(
+        self,
+        attention_input,
+        residual,
+        prepared,
+        stack_plan,
+        *,
+        keep_stack,
+        disable_recompute,
+    ):
+        from torch.utils.checkpoint import checkpoint
+
+        def project(residual):
+            x = attention_input(residual)
+            chron, stack = self.project_memory(x, prepared, stack_plan)
+            # A slice would keep the full chronological projection alive.
+            if keep_stack:
+                stack = tuple(t.contiguous() for t in stack)
+            else:
+                stack, _ = self._stack_memory(stack, stack_plan)
+            return self.gate[0](x), chron, stack
+
+        gate, inputs, stack = checkpoint(project, residual, use_reentrant=False)
+        chron, _ = self._chron_memory(
+            inputs, prepared, disable_recompute=disable_recompute
+        )
+        if keep_stack:
+            stack, _ = self._stack_memory(stack, stack_plan)
+        return gate, torch.cat((chron, stack), dim=1)
 
     def _stack_prefill(self, x, prepared, tokens, table):
         plan, cursor, retained = prepare_stack_kda_prefill(tokens, table, x.device)
@@ -345,31 +401,25 @@ class KimiDeltaAttention(RecurrentAttention):
         stack_state, stack_histories = frames.get(parent, (None, (None, None, None)))
         chron_state, chron_histories = chron_cache or (None, (None, None, None))
         chron_dim = self.chron_heads * self.head_dim
-        vectors, chron_tails, stack_tails = [], [], []
-        for projection, conv, chron_history, stack_history in zip(
-            (self.q, self.k, self.v),
-            (self.q_conv, self.k_conv, self.v_conv),
-            chron_histories,
-            stack_histories,
-            strict=True,
-        ):
-            raw = projection(x)
-            if self.chron_heads:
-                chron, tail = convolution_step(
-                    raw[:, :chron_dim], conv.weight[:chron_dim], chron_history
-                )
-                chron_tails.append(tail)
-            if stack_history is None:
-                stack_history = raw.new_zeros(3, self.stack_heads * self.head_dim)
-            stack, tail = convolution_step(
-                raw[:, chron_dim:], conv.weight[chron_dim:], stack_history
+        # Each path supplies its own history. Once selected, the depthwise
+        # convolution is independent across channels, including at the split.
+        if stack_state is None:
+            stack_histories = (x.new_zeros(3, self.stack_heads * self.head_dim),) * 3
+        histories = stack_histories
+        if self.chron_heads:
+            histories = tuple(
+                torch.cat((chron, stack.to(chron.dtype)), dim=1)
+                for chron, stack in zip(chron_histories, stack_histories, strict=True)
             )
-            stack_tails.append(tail)
-            vectors.append(
-                (torch.cat((chron, stack), dim=-1) if self.chron_heads else stack).to(
-                    raw.dtype
-                )
-            )
+        vectors, tails = self._project_cached(x, prepared, histories)
+        dtype = (
+            torch.get_autocast_dtype(x.device.type)
+            if torch.is_autocast_enabled(x.device.type)
+            else x.dtype
+        )
+        vectors = tuple(v.to(dtype) for v in vectors)
+        chron_tails = tuple(t[:, :chron_dim] for t in tails)
+        stack_tails = tuple(t[:, chron_dim:] for t in tails)
         chron_inputs, stack_inputs = self._split_memory_inputs(vectors, x)
         chron, chron_state = self._chron_memory(
             chron_inputs, prepared, chron_state, save=True
@@ -415,11 +465,14 @@ class KimiDeltaAttention(RecurrentAttention):
         return self._output(x, memory), cache
 
     def _output(self, x, memory):
-        gate = self.gate(x).view_as(memory)
+        return self.readout(self.gate[0](x), memory)
+
+    def readout(self, gate, memory):
+        gate = self.gate[1](gate).view_as(memory)
         if (
             memory.device.type == "npu"
             and self.internals is None
-            and self.head_dim == 88
+            and self.head_dim <= 256
             and memory.dtype == gate.dtype == torch.bfloat16
             and self.norm_output.weight.dtype == torch.float32
             and torch.is_autocast_enabled("npu")
@@ -433,7 +486,7 @@ class KimiDeltaAttention(RecurrentAttention):
             return self.o(
                 GatedNorm.apply(
                     memory, gate, self.norm_output.weight, self.norm_output.eps
-                ).reshape_as(x)
+                ).flatten(1)
             )
         gate = gate.sigmoid()
         if self.internals is not None:
@@ -445,7 +498,7 @@ class KimiDeltaAttention(RecurrentAttention):
                     self.internals.mean(
                         f"{name}/chron_gate", gate[:, : self.chron_heads]
                     )
-        return self.o((self.norm_output(memory) * gate).reshape_as(x))
+        return self.o((self.norm_output(memory) * gate).flatten(1))
 
     def _project_cached(self, x, prepared, histories):
         if (
@@ -467,5 +520,5 @@ class KimiDeltaAttention(RecurrentAttention):
     def _prepare_cached(self, x, cache):
         if cache is not None and x.device.type == "npu" and not torch.is_grad_enabled():
             # One sequence of one token uses the batched recurrent kernel.
-            return None, None
+            return None, None, None
         return super()._prepare_cached(x, cache)

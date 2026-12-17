@@ -15,8 +15,10 @@ import math
 import os
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import asdict
+from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -31,6 +33,7 @@ from pondera.chess.vocabulary import END, FINAL
 from pondera.data.packing import (
     PackedDocuments,
     assemble_batch,
+    balance_packs,
     max_selected_length,
     pack_batches,
     packed_batch_indices,
@@ -38,6 +41,7 @@ from pondera.data.packing import (
 )
 from pondera.models import PonderaModel
 from pondera.models.internals import Internals, attach, dashboard, detach
+from pondera.models.stack_topology import prepare_stack_kda
 from pondera.training.config import DEFAULT_CONFIG_PATH, TrainConfig, load_config
 from pondera.training.muon import build_optimizers
 from pondera.training.probe import PuzzleProbe
@@ -89,9 +93,35 @@ def _lr_scale(progress, warmup_fraction, min_lr_ratio):
     return min_lr_ratio + (1 - min_lr_ratio) * (1 + math.cos(math.pi * decay)) / 2
 
 
+def _prepare_update(stream, documents, config, model, rank, world_size):
+    entries = list(islice(stream, config.packs_per_update))
+    packs = balance_packs(
+        documents.lengths, [ids for ids, _ in entries], config.max_pack_tokens
+    )
+    tokens = sum(int(documents.lengths[ids].sum()) for ids in packs)
+    count = sum(map(len, packs))
+    batches = []
+    for start in range(0, len(packs), world_size):
+        i = start + rank
+        batch = assemble_batch(documents, packs[i] if i < len(packs) else [])
+        if batch["tokens"] and model.needs_tokenizer:
+            ids = batch["input_ids"]
+            boundaries = batch["cu_seqlens"].tolist()
+            if model.navigation:
+                batch["navigation_reads"] = model.prepare_navigation(ids, boundaries)
+            if model.kda_stack_heads:
+                batch["stack_plan"] = prepare_stack_kda(
+                    ids, boundaries, model._navigation_table, "cpu"
+                )
+        batches.append(batch)
+    return batches, tokens, count, len(packs), entries[-1][1]
+
+
 def _move(batch, device):
-    moved = {
+    return {
         "host_input_ids": batch["input_ids"],
+        "navigation_reads": batch.get("navigation_reads"),
+        "stack_plan": batch["stack_plan"].to(device) if "stack_plan" in batch else None,
         "input_ids": torch.as_tensor(
             batch["input_ids"], dtype=torch.long, device=device
         ),
@@ -99,21 +129,22 @@ def _move(batch, device):
         "cu_seqlens": batch["cu_seqlens"].tolist(),
         "labeled_tokens": batch["tokens"] - batch["documents"],
     }
-    return moved
 
 
-def _forward(model, batch):
+def _forward(model, batch, *, labels=None):
     raw_model = _module(model)
     device_type = raw_model.token_embedding.weight.device.type
     options = {}
     if raw_model.needs_tokenizer and "host_input_ids" in batch:
         options["host_tokens"] = batch["host_input_ids"]
+        options["navigation_reads"] = batch.get("navigation_reads")
+        options["stack_plan"] = batch.get("stack_plan")
     with torch.autocast(
         device_type=device_type,
         dtype=torch.bfloat16,
         enabled=device_type in {"cuda", "npu"},
     ):
-        return model(batch["input_ids"], batch["cu_seqlens"], **options)
+        return model(batch["input_ids"], batch["cu_seqlens"], labels=labels, **options)
 
 
 def _loss(model, batch):
@@ -125,15 +156,7 @@ def _loss(model, batch):
             "cu_seqlens": [0, 1],
         }
         return _forward(model, moved).float().sum() * 0.0, 0
-    logits = _forward(model, batch)
-    labeled = batch["labeled_tokens"]
-    if not labeled:
-        # A nonempty unsupervised batch still participates in the same forward/DDP.
-        return logits.float().sum() * 0.0, 0
-    logits = logits.float().view(-1, logits.shape[-1])
-    labels = batch["labels"].view(-1)
-    loss = F.cross_entropy(logits, labels, ignore_index=-100)
-    return loss, labeled
+    return _forward(model, batch, labels=batch["labels"]), batch["labeled_tokens"]
 
 
 def _final_positions(host_ids, boundaries):
@@ -304,12 +327,15 @@ def save_training_checkpoint(
 ):
     if keep_last < 1:
         raise ValueError("checkpoint_keep_last must be positive")
+    matrix_state = optimizers[0].checkpoint_state()
+    if dist.is_initialized() and dist.get_rank() != 0:
+        return
     model = _module(model)
     payload = {
         "format_version": CHECKPOINT_FORMAT_VERSION,
         **run_config,
         "model_state_dict": model.state_dict(),
-        "optimizer_state_dicts": [optimizer.state_dict() for optimizer in optimizers],
+        "optimizer_state_dicts": [matrix_state, optimizers[1].state_dict()],
         "micro_step": micro_step,
         "update": update,
         "presented_documents": presented_documents,
@@ -463,7 +489,8 @@ def train(
     micro_step = update = presented_documents = 0
     swanlab_run_id = None
     if resume is not None:
-        state = torch.load(resume, map_location=device, weights_only=True)
+        # Load on the host so a local momentum view cannot retain every rank's storage.
+        state = torch.load(resume, map_location="cpu", weights_only=True)
         version = state["format_version"]
         if version not in (3, CHECKPOINT_FORMAT_VERSION):
             raise ValueError("Unsupported training checkpoint format")
@@ -511,6 +538,7 @@ def train(
             group["weight_decay"] = config.adamw_weight_decay
         micro_step, update = state["micro_step"], state["update"]
         presented_documents = state["presented_documents"]
+        del state, saved
     if stop_after_update is not None and update >= stop_after_update:
         raise ValueError("Checkpoint already reached the requested optimizer step")
     update_limit = min(
@@ -530,6 +558,7 @@ def train(
         if presented_documents > config.max_presented_documents:
             raise ValueError("Checkpoint already exceeds the document presentation cap")
     if world_size > 1:
+        optimizers[0].shard()
         distributed_args = (
             {} if device.type == "cpu" else {"device_ids": [device.index]}
         )
@@ -566,38 +595,31 @@ def train(
         max_documents=target_documents,
     )
     started = time.monotonic()
-    try:
-        while (update_limit is None or update < update_limit) and (
-            target_documents is None or presented_documents < target_documents
+    pool = ThreadPoolExecutor(max_workers=1)
+
+    def prefetch(next_update):
+        if (update_limit is not None and next_update >= update_limit) or (
+            target_documents is not None and presented_documents >= target_documents
         ):
+            return None
+        return pool.submit(
+            _prepare_update,
+            batch_stream,
+            documents,
+            config,
+            _module(model),
+            rank,
+            world_size,
+        )
+
+    try:
+        pending = prefetch(update)
+        while pending is not None:
             update_started = time.monotonic()
-            batches = []
-            total_labeled = 0
-            total_tokens = 0
-            last_epoch = 0
-            packs_remaining = config.packs_per_update
-            while packs_remaining and (
-                target_documents is None or presented_documents < target_documents
-            ):
-                local_indices = []
-                for batch_rank in range(min(world_size, packs_remaining)):
-                    if (
-                        target_documents is not None
-                        and presented_documents >= target_documents
-                    ):
-                        break
-                    document_indices, last_epoch = next(batch_stream)
-                    tokens = int(documents.lengths[document_indices].sum())
-                    total_tokens += tokens
-                    presented_documents += len(document_indices)
-                    micro_step += 1
-                    packs_remaining -= 1
-                    if batch_rank == rank:
-                        local_indices = document_indices
-                batch = assemble_batch(documents, local_indices)
-                total_labeled += batch["tokens"] - batch["documents"]
-                batches.append(batch)
-            total_labeled = _reduce(total_labeled, device)
+            batches, total_tokens, count, packs, last_epoch = pending.result()
+            presented_documents += count
+            micro_step += packs
+            total_labeled = total_tokens - count
             if rank == 0:
                 progress_path = output_dir / "progress.json"
                 temporary = progress_path.with_suffix(".tmp")
@@ -626,6 +648,10 @@ def train(
                 )
                 with context:
                     loss, _ = _loss(model, moved)
+                    if index == 0:
+                        # Start host work after queuing forward so the Python
+                        # topology walk does not delay this update's transfers.
+                        pending = prefetch(update + 1)
                     (loss * (weight * world_size / total_labeled)).backward()
                 update_loss += loss.detach() * weight
             grad_norm = torch.nn.utils.get_total_norm(
@@ -781,11 +807,7 @@ def train(
                 tracker.log(values, step=update)
             if rank == 0:
                 print(json.dumps(record), flush=True)
-            if (
-                rank == 0
-                and config.checkpoint_every
-                and update % config.checkpoint_every == 0
-            ):
+            if config.checkpoint_every and update % config.checkpoint_every == 0:
                 save_training_checkpoint(
                     output_dir / "checkpoint.pth",
                     model,
@@ -798,7 +820,11 @@ def train(
                     keep_last=config.checkpoint_keep_last,
                     swanlab_run_id=swanlab_run_id,
                 )
-        if rank == 0:
+        if (
+            not config.checkpoint_every
+            or update % config.checkpoint_every
+            or not history
+        ):
             save_training_checkpoint(
                 output_dir / "checkpoint.pth",
                 model,
@@ -812,6 +838,7 @@ def train(
                 swanlab_run_id=swanlab_run_id,
             )
     finally:
+        pool.shutdown()
         if tracker is not None:
             tracker.finish()
     if world_size > 1:
