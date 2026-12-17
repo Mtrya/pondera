@@ -123,6 +123,7 @@ class DeltaTests(unittest.TestCase):
         for lengths, d, dtype in (
             ((3, 2), 88, torch.float32),
             ((4,), 88, torch.bfloat16),
+            ((4, 3), 64, torch.bfloat16),
             ((35,), 5, torch.float32),
         ):
             n = sum(lengths)

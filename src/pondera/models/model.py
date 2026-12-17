@@ -11,7 +11,7 @@ from pondera.models.block_attn_res import DepthRead, summarize
 from pondera.models.config import validate_model_config
 from pondera.models.delta import KimiDeltaAttention
 from pondera.models.loop_message import LoopMessage
-from pondera.models.move_head import FactorizedMoveHead
+from pondera.models.move_head import FactorizedMoveHead, linear_cross_entropy
 from pondera.models.navigation import navigation_sources, navigation_table
 from pondera.models.softmax import CausalSelfAttention, RMSNorm, situ_glu
 from pondera.models.stack_topology import prepare_stack_kda
@@ -195,6 +195,7 @@ class PonderaModel(nn.Module):
         host_tokens,
         stack_plan,
         message,
+        keep_stack=None,
     ):
         block = self.blocks[index]
         spec = self.block_configs[index]
@@ -203,29 +204,57 @@ class PonderaModel(nn.Module):
         partial_start = group_start if has_partial_group else None
         if self.internals is not None:
             self.internals.pass_index = pass_index + 1
-        x = self._read(depth_position, residual, sources, partial_start)
-        if message is not None:
-            segment, sublayer = message
-            x = self.loop_messages[segment][sublayer](x, previous)
-        x = block.norm_attention(x)
         attention = block.attention
-        options = {}
-        if spec.attention == "kda" and self.kda_stack_heads:
-            if prepared is None:
-                options = {"host_tokens": host_tokens, "table": self._navigation_table}
-            else:
-                options = {"stack_plan": stack_plan}
-        if prepared is None:
-            attended, attention_cache = attention.forward_cached(
-                x, cu_seqlens, attention_cache, **options
+
+        def attention_input(residual):
+            x = self._read(depth_position, residual, sources, partial_start)
+            if message is not None:
+                segment, sublayer = message
+                x = self.loop_messages[segment][sublayer](x, previous)
+            return block.norm_attention(x)
+
+        def feed_forward(residual, attended):
+            residual = residual + attended
+            x = self._read(depth_position + 1, residual, sources, group_start)
+            if message is not None:
+                segment, sublayer = message
+                x = self.loop_messages[segment][sublayer + 1](x, previous)
+            return residual + block.feed_forward(x)
+
+        if keep_stack is not None:
+            # Replaying FLA's state update is cheap for a single 64-wide tile.
+            # On repeated passes use that tradeoff to bound saved activations.
+            gate, memory = attention.checkpointed_memory(
+                attention_input,
+                residual,
+                prepared,
+                stack_plan,
+                keep_stack=keep_stack,
+                disable_recompute=pass_index == 0 or attention.head_dim > 64,
             )
+
+            def finish(residual, gate, memory):
+                return feed_forward(residual, attention.readout(gate, memory))
+
+            residual = checkpoint(finish, residual, gate, memory, use_reentrant=False)
         else:
-            attended = attention(x, prepared, **options)
-        residual = residual + attended
-        x = self._read(depth_position + 1, residual, sources, group_start)
-        if message is not None:
-            x = self.loop_messages[segment][sublayer + 1](x, previous)
-        residual = residual + block.feed_forward(x)
+            x = attention_input(residual)
+            options = {}
+            if spec.attention == "kda" and self.kda_stack_heads:
+                if prepared is None:
+                    options = {
+                        "host_tokens": host_tokens,
+                        "table": self._navigation_table,
+                    }
+                else:
+                    options = {"stack_plan": stack_plan}
+            if prepared is None:
+                attended, attention_cache = attention.forward_cached(
+                    x, cu_seqlens, attention_cache, **options
+                )
+            else:
+                attended = attention(x, prepared, **options)
+            residual = feed_forward(residual, attended)
         if spec.navigation:
             navigation = self.navigation[str(index)]
             if prepared is None:
@@ -242,6 +271,7 @@ class PonderaModel(nn.Module):
         cu_seqlens,
         *,
         cached=False,
+        labels=None,
         caches=None,
         navigation_reads=None,
         host_tokens=None,
@@ -307,7 +337,20 @@ class PonderaModel(nn.Module):
                         stack_plan,
                         message,
                     )
-                    if recompute:
+                    if (
+                        recompute
+                        and self.kda_stack_heads
+                        and self.block_configs[index].attention == "kda"
+                        and input_ids.device.type == "npu"
+                        and self.internals is None
+                        and input_ids.numel()
+                    ):
+                        # Stack state grows with branch count. Retain it only
+                        # in the first segment, before the repeated passes.
+                        residual, cache = self._block(
+                            *args, keep_stack=segment == 0 and pass_index == 0
+                        )
+                    elif recompute:
                         residual, cache = checkpoint(
                             self._block, *args, use_reentrant=False
                         )
@@ -361,10 +404,22 @@ class PonderaModel(nn.Module):
             self.internals.pass_index = 1
         partial_start = group_start if group_start is not residual else None
         x = self._read(len(self.depth_reads), residual, sources, partial_start)
-        return self.head(self.norm(x)), tuple(outgoing)
+        hidden = self.norm(x)
+        result = (
+            self.head(hidden)
+            if labels is None
+            else linear_cross_entropy(self.head, hidden, labels)
+        )
+        return result, tuple(outgoing)
 
     def forward(
-        self, input_ids, cu_seqlens, *, navigation_reads=None, host_tokens=None
+        self,
+        input_ids,
+        cu_seqlens,
+        *,
+        navigation_reads=None,
+        host_tokens=None,
+        labels=None,
     ):
         stack_plan = None
         if self.kda_stack_heads or (self.navigation and navigation_reads is None):
@@ -388,6 +443,7 @@ class PonderaModel(nn.Module):
             input_ids,
             cu_seqlens,
             navigation_reads=navigation_reads,
+            labels=labels,
             stack_plan=stack_plan,
         )[0]
 

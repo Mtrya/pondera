@@ -102,7 +102,7 @@ def _move(batch, device):
     return moved
 
 
-def _forward(model, batch):
+def _forward(model, batch, *, labels=None):
     raw_model = _module(model)
     device_type = raw_model.token_embedding.weight.device.type
     options = {}
@@ -113,7 +113,7 @@ def _forward(model, batch):
         dtype=torch.bfloat16,
         enabled=device_type in {"cuda", "npu"},
     ):
-        return model(batch["input_ids"], batch["cu_seqlens"], **options)
+        return model(batch["input_ids"], batch["cu_seqlens"], labels=labels, **options)
 
 
 def _loss(model, batch):
@@ -125,15 +125,7 @@ def _loss(model, batch):
             "cu_seqlens": [0, 1],
         }
         return _forward(model, moved).float().sum() * 0.0, 0
-    logits = _forward(model, batch)
-    labeled = batch["labeled_tokens"]
-    if not labeled:
-        # A nonempty unsupervised batch still participates in the same forward/DDP.
-        return logits.float().sum() * 0.0, 0
-    logits = logits.float().view(-1, logits.shape[-1])
-    labels = batch["labels"].view(-1)
-    loss = F.cross_entropy(logits, labels, ignore_index=-100)
-    return loss, labeled
+    return _forward(model, batch, labels=batch["labels"]), batch["labeled_tokens"]
 
 
 def _final_positions(host_ids, boundaries):

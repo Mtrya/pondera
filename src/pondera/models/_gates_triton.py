@@ -365,7 +365,9 @@ class GatedNorm(torch.autograd.Function):
         gate = gate.sigmoid()
         y = torch.empty_like(x)
         ctx.save_for_backward(x, gate, weight, inv)
-        _gated_norm[(triton.cdiv(n, 32),)](
+        # Bound the backward tile to 4096 elements on Ascend.
+        ctx.rows = 16 if w > 128 else 32
+        _gated_norm[(triton.cdiv(n, ctx.rows),)](
             x,
             gate,
             weight,
@@ -378,7 +380,7 @@ class GatedNorm(torch.autograd.Function):
             n,
             w,
             triton.next_power_of_2(w),
-            32,
+            ctx.rows,
             False,
         )
         return y
@@ -389,7 +391,7 @@ class GatedNorm(torch.autograd.Function):
         x, gate, weight, inv = ctx.saved_tensors
         w = x.shape[-1]
         n = inv.numel()
-        blocks = triton.cdiv(n, 32)
+        blocks = triton.cdiv(n, ctx.rows)
         dx, dg = torch.empty_like(x), torch.empty_like(gate)
         dw = weight.new_empty(blocks, w)
         _gated_norm[(blocks,)](
@@ -405,7 +407,7 @@ class GatedNorm(torch.autograd.Function):
             n,
             w,
             triton.next_power_of_2(w),
-            32,
+            ctx.rows,
             True,
         )
         return dx, dg, dw.sum(0), None

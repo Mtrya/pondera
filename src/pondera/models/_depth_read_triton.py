@@ -176,6 +176,11 @@ class _DepthRead(torch.autograd.Function):
         output = torch.empty_like(values[0])
         rows, width = output.shape
         normalizer = output.new_empty(rows)
+        ctx.block_width = (
+            width
+            if output.device.type == "npu" and width % 64 == 0 and width <= 1024
+            else triton.next_power_of_2(width)
+        )
         block_rows = 4
         _forward[(triton.cdiv(rows, block_rows),)](
             *_pointers(values),
@@ -185,9 +190,7 @@ class _DepthRead(torch.autograd.Function):
             normalizer,
             rows,
             width,
-            width
-            if output.device.type == "npu" and width == 704
-            else triton.next_power_of_2(width),
+            ctx.block_width,
             block_rows,
             source_count,
         )
@@ -217,9 +220,7 @@ class _DepthRead(torch.autograd.Function):
             grad_weight_tiles,
             rows,
             width,
-            width
-            if output.device.type == "npu" and width == 704
-            else triton.next_power_of_2(width),
+            ctx.block_width,
             block_rows,
             tiles_per_program,
             source_count,
