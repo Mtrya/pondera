@@ -196,49 +196,48 @@ class DeltaTests(unittest.TestCase):
         )
         self.check_stack_gradients(actual, expected, inputs[1:])
 
+    def test_chunk_kda_packed(self):
+        import os
 
-def test_chunk_kda_packed():
-    import os
+        from pondera.models.memory import prepare_chunks
 
-    from pondera.models.memory import prepare_chunks
+        device = "cpu" if os.getenv("TRITON_INTERPRET") == "1" else accelerator()
+        if device == "cuda":
+            self.skipTest("Ascend or Triton interpreter required")
+        from pondera.models._chunk_kda_triton import chunk_kda
 
-    device = "cpu" if os.getenv("TRITON_INTERPRET") == "1" else accelerator()
-    if device == "cuda":
-        raise unittest.SkipTest("Ascend or Triton interpreter required")
-    from pondera.models._chunk_kda_triton import chunk_kda
-
-    torch.manual_seed(640)
-    torch.set_num_threads(1)
-    boundaries = [0, 1, 24, 88, 159]
-    shape = (boundaries[-1], 2, 64)
-    q, k, v = [torch.randn(shape).bfloat16().float() for _ in range(3)]
-    g = -torch.rand(shape) * 0.15
-    g[28, 0, 0] = -150
-    b = torch.rand(shape[:2])
-    args = [t.requires_grad_() for t in (q, k, v, g, b)]
-    dy = torch.randn(shape).bfloat16()
-    norm = [_l2_normalize_fp32(x) for x in (q, k)]
-    y = torch.cat(
-        [
-            delta_recurrent(*(x[a:z] for x in (*norm, v, g, b)))[0]
-            for a, z in zip(boundaries, boundaries[1:])
+        torch.manual_seed(640)
+        torch.set_num_threads(1)
+        boundaries = [0, 1, 24, 88, 159]
+        shape = (boundaries[-1], 2, 64)
+        q, k, v = [torch.randn(shape).bfloat16().float() for _ in range(3)]
+        g = -torch.rand(shape) * 0.15
+        g[28, 0, 0] = -150
+        b = torch.rand(shape[:2])
+        args = [t.requires_grad_() for t in (q, k, v, g, b)]
+        dy = torch.randn(shape).bfloat16()
+        norm = [_l2_normalize_fp32(x) for x in (q, k)]
+        y = torch.cat(
+            [
+                delta_recurrent(*(x[a:z] for x in (*norm, v, g, b)))[0]
+                for a, z in zip(boundaries, boundaries[1:])
+            ]
+        )
+        refs = (y, *torch.autograd.grad(y, args, dy.float()))
+        meta = prepare_chunks(torch.tensor(boundaries), device)
+        xs = [
+            t.detach()
+            .to(device, torch.bfloat16 if i < 3 else torch.float32)
+            .requires_grad_()
+            for i, t in enumerate(args)
         ]
-    )
-    refs = (y, *torch.autograd.grad(y, args, dy.float()))
-    meta = prepare_chunks(torch.tensor(boundaries), device)
-    xs = [
-        t.detach()
-        .to(device, torch.bfloat16 if i < 3 else torch.float32)
-        .requires_grad_()
-        for i, t in enumerate(args)
-    ]
 
-    def run(keep):
-        out = chunk_kda(*xs, meta, keep)
-        return (out.detach(), *torch.autograd.grad(out, xs, dy.to(device)))
+        def run(keep):
+            out = chunk_kda(*xs, meta, keep)
+            return (out.detach(), *torch.autograd.grad(out, xs, dy.to(device)))
 
-    values = run(True)
-    for i, (x, ref, again) in enumerate(zip(values, refs, run(False), strict=True)):
-        assert torch.equal(x, again)
-        error = (x.float().cpu() - ref).norm() / ref.norm()
-        assert error < (0.01 if i == 0 else 0.015), (i, error)
+        values = run(True)
+        for i, (x, ref, again) in enumerate(zip(values, refs, run(False), strict=True)):
+            self.assertTrue(torch.equal(x, again))
+            error = (x.float().cpu() - ref).norm() / ref.norm()
+            self.assertLess(error, 0.01 if i == 0 else 0.015)

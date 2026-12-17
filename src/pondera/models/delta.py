@@ -412,7 +412,12 @@ class KimiDeltaAttention(RecurrentAttention):
                 for chron, stack in zip(chron_histories, stack_histories, strict=True)
             )
         vectors, tails = self._project_cached(x, prepared, histories)
-        vectors = tuple(v.to(t.dtype) for v, t in zip(vectors, tails, strict=True))
+        dtype = (
+            torch.get_autocast_dtype(x.device.type)
+            if torch.is_autocast_enabled(x.device.type)
+            else x.dtype
+        )
+        vectors = tuple(v.to(dtype) for v in vectors)
         chron_tails = tuple(t[:, :chron_dim] for t in tails)
         stack_tails = tuple(t[:, chron_dim:] for t in tails)
         chron_inputs, stack_inputs = self._split_memory_inputs(vectors, x)
