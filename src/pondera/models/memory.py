@@ -18,7 +18,7 @@ class CausalConvolution(nn.Conv1d):
         super().__init__(width, width, kernel_size=4, groups=width, bias=False)
 
     def forward(self, x, prepared, *, weight=None):
-        cu_cpu, cu_device = prepared
+        cu_cpu, cu_device, _ = prepared
         if x.device.type in ("cuda", "npu"):
             from fla.modules.causal_conv1d import causal_conv1d
 
@@ -62,13 +62,29 @@ class CausalConvolution(nn.Conv1d):
         return result, history
 
 
+def prepare_chunks(cu, device):
+    """Packed token ranges and the range of chunks belonging to each document."""
+    boundaries = cu.tolist()
+    chunks = []
+    offsets = [0]
+    for start, end in zip(boundaries, boundaries[1:]):
+        chunks.extend((i, min(end - i, 64)) for i in range(start, end, 64))
+        offsets.append(len(chunks))
+    return tuple(
+        torch.tensor(x, dtype=torch.int32, device=device) for x in (chunks, offsets)
+    )
+
+
 class RecurrentAttention(nn.Module):
     """Q/K/V convolutions with a subclass's memory update and output readout."""
 
     @staticmethod
     def prepare(cu_seqlens, device):
         cu = torch.as_tensor(cu_seqlens, dtype=torch.int64, device="cpu")
-        return cu, cu.to(device, non_blocking=True)
+        chunks = None
+        if torch.device(device).type == "npu":
+            chunks = prepare_chunks(cu, device)
+        return cu, cu.to(device, non_blocking=True), chunks
 
     def __init__(self, hidden_size, num_heads):
         super().__init__()

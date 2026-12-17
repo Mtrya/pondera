@@ -222,15 +222,13 @@ class PonderaModel(nn.Module):
             return residual + block.feed_forward(x)
 
         if keep_stack is not None:
-            # Replaying FLA's state update is cheap for a single 64-wide tile.
-            # On repeated passes use that tradeoff to bound saved activations.
             gate, memory = attention.checkpointed_memory(
                 attention_input,
                 residual,
                 prepared,
                 stack_plan,
                 keep_stack=keep_stack,
-                disable_recompute=pass_index == 0 or attention.head_dim > 64,
+                disable_recompute=pass_index == 0 or attention.head_dim >= 64,
             )
 
             def finish(residual, gate, memory):
@@ -345,11 +343,13 @@ class PonderaModel(nn.Module):
                         and self.internals is None
                         and input_ids.numel()
                     ):
-                        # Stack state grows with branch count. Retain it only
-                        # in the first segment, before the repeated passes.
-                        residual, cache = self._block(
-                            *args, keep_stack=segment == 0 and pass_index == 0
+                        # The 64-channel scan leaves room for the first
+                        # traversal of each segment's stack, including the loop.
+                        attention = self.blocks[index].attention
+                        keep = pass_index == 0 and (
+                            segment == 0 or attention.head_dim == 64
                         )
+                        residual, cache = self._block(*args, keep_stack=keep)
                     elif recompute:
                         residual, cache = checkpoint(
                             self._block, *args, use_reentrant=False

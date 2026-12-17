@@ -53,7 +53,22 @@ def delta_attention(
     disable_recompute=False,
 ):
     """Run KDA over packed documents or a cached token."""
-    cu_cpu, cu_device = prepared
+    cu_cpu, cu_device, chunks = prepared
+    if (
+        chunks is not None
+        and torch.is_grad_enabled()
+        and not stack_step
+        and cache is None
+        and not output_final_state
+        and q.shape[-1] == 64
+        and all(x.is_contiguous() for x in (q, k, v, g, beta))
+        and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and g.dtype == beta.dtype == torch.float32
+        and 0 < 2 * len(chunks[0]) * q.shape[1] <= 65535
+    ):
+        from pondera.models._chunk_kda_triton import chunk_kda
+
+        return chunk_kda(q, k, v, g, beta, chunks, disable_recompute), None
     # FLA recurrent decode is inference-only. Keep differentiable single-step
     # stack writes on the FP32 recurrence, even on accelerators.
     if q.device.type in ("cuda", "npu") and not (
@@ -511,5 +526,5 @@ class KimiDeltaAttention(RecurrentAttention):
     def _prepare_cached(self, x, cache):
         if cache is not None and x.device.type == "npu" and not torch.is_grad_enabled():
             # One sequence of one token uses the batched recurrent kernel.
-            return None, None
+            return None, None, None
         return super()._prepare_cached(x, cache)
