@@ -72,11 +72,19 @@ def _norm(X, Y, base, n, H: tl.constexpr):
 
 
 @triton.jit
-def _prepare(Q, K, G, QN, KN, C, Chunks, H: tl.constexpr):
+def _normalize(Q, K, QN, KN, N):
+    base = tl.program_id(0) * 64
+    _norm(Q, QN, base, N - base, 1)
+    _norm(K, KN, base, N - base, 1)
+
+
+@triton.jit
+def _prefix(G, C, Chunks, H: tl.constexpr, BACK: tl.constexpr):
     base, n, _ = _layout(Chunks, H)
-    _norm(Q, QN, base, n, H)
-    _norm(K, KN, base, n, H)
-    _store(C, base, n, tl.cumsum(_load(G, base, n, H), 0) * 1.4426950408889634, H)
+    values = tl.cumsum(_load(G, base, n, H), 0, reverse=BACK)
+    if not BACK:
+        values *= 1.4426950408889634
+    _store(C, base, n, values, H)
 
 
 @triton.jit
@@ -298,8 +306,8 @@ def _wide_grad(Q, K, C, DA, DL, DQ, DK, DG, Chunks, H: tl.constexpr):
     i = tl.arange(0, 16)
     for block in range(4):
         r = block * 16 + i
-        for part in range(2):
-            d = part * 16 + i + tl.program_id(2) * 32
+        for part in range(4):
+            d = part * 16 + i
             off = (base + r[:, None] * H) * 64 + d[None, :]
             q = tl.load(Q + off, r[:, None] < n, 0.0).to(tl.float32)
             k = tl.load(K + off, r[:, None] < n, 0.0).to(tl.float32)
@@ -343,7 +351,7 @@ def _wide_grad(Q, K, C, DA, DL, DQ, DK, DG, Chunks, H: tl.constexpr):
 def _intra_grad(Q, K, C, DA, DL, DQ, DK, DG, Chunks, H: tl.constexpr):
     base, n, m = _layout(Chunks, H)
     i = tl.arange(0, 64)
-    col = tl.program_id(2) * 32 + tl.arange(0, 32)
+    col = tl.arange(0, 64)
     off = (base + i[:, None] * H) * 64 + col[None, :]
     last = tl.load(C + (base + (n - 1) * H) * 64 + col)
     # DA and DL are already triangular. For a span of at most 180 bits
@@ -396,11 +404,10 @@ def _norm_grad(X, DX, OUT, base, n, H: tl.constexpr):
 
 
 @triton.jit
-def _finish(Q, K, DQ, DK, DG, OQ, OK, Chunks, H: tl.constexpr):
-    base, n, _ = _layout(Chunks, H)
-    _norm_grad(Q, DQ, OQ, base, n, H)
-    _norm_grad(K, DK, OK, base, n, H)
-    _store(DG, base, n, tl.cumsum(_load(DG, base, n, H), 0, reverse=True), H)
+def _finish(Q, K, DQ, DK, OQ, OK, N):
+    base = tl.program_id(0) * 64
+    _norm_grad(Q, DQ, OQ, base, N - base, 1)
+    _norm_grad(K, DK, OK, base, N - base, 1)
 
 
 def _forward_state(k, c, v, b, p, s, r, chunks, offsets, h):
@@ -422,7 +429,9 @@ class _ChunkKDA(torch.autograd.Function):
         a.zero_()
         lower = torch.zeros_like(p, dtype=torch.float32)
         r, out = torch.empty_like(v), torch.empty_like(v)
-        _prepare[grid](q, k, g, qn, kn, c, chunks, h)
+        rows = len(q) * h
+        _normalize[(triton.cdiv(rows, 64),)](q, k, qn, kn, rows)
+        _prefix[grid](g, c, chunks, h, False)
         _diagonal[(*grid, 2)](qn, kn, c, b, a, lower, chunks, h)
         _solve[(*grid, 2)](lower, chunks, h)
         _cross[grid](qn, kn, c, b, a, lower, p, chunks, h)
@@ -465,8 +474,10 @@ class _ChunkKDA(torch.autograd.Function):
         _scan[docs](kn, c, dr, p, ds, dv, qn, do, b, chunks, offsets, h, True)
         _matrix_grad[grid](b, r, do, dv, db, da, dl, chunks, h)
         _state_grad[(*grid, 2)](qn, kn, c, s, ds, r, do, dv, dq, dk, dg, chunks, h)
-        _intra_grad[(*grid, 2)](qn, kn, c, da, dl, dq, dk, dg, chunks, h)
-        _finish[grid](q, k, dq, dk, dg, oq, ok, chunks, h)
+        _intra_grad[grid](qn, kn, c, da, dl, dq, dk, dg, chunks, h)
+        rows = len(q) * h
+        _finish[(triton.cdiv(rows, 64),)](q, k, dq, dk, oq, ok, rows)
+        _prefix[grid](dg, dg, chunks, h, True)
         return oq, ok, dv.to(do.dtype), dg, db, None, None, None
 
 

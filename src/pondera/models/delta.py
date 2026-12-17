@@ -8,7 +8,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from pondera.models.memory import RecurrentAttention, convolution_step
+from pondera.models.memory import RecurrentAttention
 from pondera.models.softmax import RMSNorm
 from pondera.models.stack_topology import StackCursor, prepare_stack_kda_prefill
 
@@ -401,31 +401,20 @@ class KimiDeltaAttention(RecurrentAttention):
         stack_state, stack_histories = frames.get(parent, (None, (None, None, None)))
         chron_state, chron_histories = chron_cache or (None, (None, None, None))
         chron_dim = self.chron_heads * self.head_dim
-        vectors, chron_tails, stack_tails = [], [], []
-        for projection, conv, chron_history, stack_history in zip(
-            (self.q, self.k, self.v),
-            (self.q_conv, self.k_conv, self.v_conv),
-            chron_histories,
-            stack_histories,
-            strict=True,
-        ):
-            raw = projection(x)
-            if self.chron_heads:
-                chron, tail = convolution_step(
-                    raw[:, :chron_dim], conv.weight[:chron_dim], chron_history
-                )
-                chron_tails.append(tail)
-            if stack_history is None:
-                stack_history = raw.new_zeros(3, self.stack_heads * self.head_dim)
-            stack, tail = convolution_step(
-                raw[:, chron_dim:], conv.weight[chron_dim:], stack_history
+        # Each path supplies its own history. Once selected, the depthwise
+        # convolution is independent across channels, including at the split.
+        if stack_state is None:
+            stack_histories = (x.new_zeros(3, self.stack_heads * self.head_dim),) * 3
+        histories = stack_histories
+        if self.chron_heads:
+            histories = tuple(
+                torch.cat((chron, stack.to(chron.dtype)), dim=1)
+                for chron, stack in zip(chron_histories, stack_histories, strict=True)
             )
-            stack_tails.append(tail)
-            vectors.append(
-                (torch.cat((chron, stack), dim=-1) if self.chron_heads else stack).to(
-                    raw.dtype
-                )
-            )
+        vectors, tails = self._project_cached(x, prepared, histories)
+        vectors = tuple(v.to(t.dtype) for v, t in zip(vectors, tails, strict=True))
+        chron_tails = tuple(t[:, :chron_dim] for t in tails)
+        stack_tails = tuple(t[:, chron_dim:] for t in tails)
         chron_inputs, stack_inputs = self._split_memory_inputs(vectors, x)
         chron, chron_state = self._chron_memory(
             chron_inputs, prepared, chron_state, save=True

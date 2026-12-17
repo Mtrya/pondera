@@ -226,6 +226,40 @@ def _mix_backward(
 
 
 @triton.jit
+def _mix_forward(
+    a,
+    ra,
+    b,
+    rb,
+    q,
+    m,
+    probs,
+    n,
+    W: tl.constexpr,
+    B: tl.constexpr,
+    R: tl.constexpr,
+):
+    row = tl.program_id(0) * R + tl.arange(0, R)
+    col = tl.arange(0, B)
+    i = row[:, None] * W + col[None, :]
+    mask = (row[:, None] < n) & (col[None, :] < W)
+    u = tl.load(a + i, mask, 0) * tl.load(ra + row, row < n, 0)[:, None]
+    v = tl.load(b + i, mask, 0) * tl.load(rb + row, row < n, 0)[:, None]
+    query = tl.load(q + col, col < W, 0)
+    s0 = tl.sum(u * query[None, :], 1) * (W**-0.5)
+    s1 = tl.sum(v * query[None, :], 1) * (W**-0.5)
+    top = tl.maximum(s0, s1)
+    e0 = tl.exp(s0 - top)
+    e1 = tl.exp(s1 - top)
+    p = e0 / (e0 + e1)
+    z = e1 / (e0 + e1)
+    message = u * p[:, None] + v * z[:, None]
+    tl.store(probs + row * 2, p, row < n)
+    tl.store(probs + row * 2 + 1, z, row < n)
+    tl.store(m + i, message, mask)
+
+
+@triton.jit
 def _pack_norms(
     x, m, rx, rm, out, n, W: tl.constexpr, B: tl.constexpr, R: tl.constexpr
 ):
@@ -247,29 +281,32 @@ class _Mix(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, a, ra, b, rb, q, dtype):
-        with torch.autocast(x.device.type, enabled=False):
-            u = a * ra[:, None]
-            v = b * rb[:, None]
-            scale = x.shape[1] ** -0.5
-            scores = torch.stack(
-                [
-                    torch.nn.functional.linear(t, q[None]).squeeze(-1) * scale
-                    for t in (u, v)
-                ],
-                -1,
-            )
-            p = scores.softmax(-1)
-            m = p[:, :1] * u + p[:, 1:] * v
-            inv_x, inv_m = (
-                torch.rsqrt(t.square().mean(-1, keepdim=True) + 1e-6) for t in (x, m)
-            )
-            ctx.save_for_backward(x, a, ra, b, rb, q, p, inv_x, inv_m)
-            n, w = x.shape
-            packed = x.new_empty((n, 2 * w), dtype=dtype)
-            _pack_norms[(triton.cdiv(n, 4),)](
-                x, m, inv_x, inv_m, packed, n, w, triton.next_power_of_2(w), 4
-            )
-            return m, packed
+        n, w = x.shape
+        m = torch.empty_like(x)
+        p = x.new_empty(n, 2)
+        packed = x.new_empty((n, 2 * w), dtype=dtype)
+        _mix_forward[(triton.cdiv(n, 4),)](
+            a,
+            ra,
+            b,
+            rb,
+            q,
+            m,
+            p,
+            n,
+            w,
+            w if w == 768 and x.device.type == "npu" else triton.next_power_of_2(w),
+            4,
+            enable_fp_fusion=False,
+        )
+        inv_x, inv_m = (
+            torch.rsqrt(t.square().mean(-1, keepdim=True) + 1e-6) for t in (x, m)
+        )
+        ctx.save_for_backward(x, a, ra, b, rb, q, p, inv_x, inv_m)
+        _pack_norms[(triton.cdiv(n, 4),)](
+            x, m, inv_x, inv_m, packed, n, w, triton.next_power_of_2(w), 4
+        )
+        return m, packed
 
     @staticmethod
     @once_differentiable

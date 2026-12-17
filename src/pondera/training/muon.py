@@ -11,6 +11,7 @@ the initial matrix radius (https://arxiv.org/abs/2606.16899).
 """
 
 import torch
+import torch.distributed as dist
 from torch import nn
 
 
@@ -32,12 +33,75 @@ class Muon(torch.optim.Optimizer):
     def __init__(self, params, lr, *, hyperball=False):
         super().__init__(params, dict(lr=lr, hyperball=hyperball))
 
+    def shard(self):
+        """Assign whole matrices to DDP ranks, balancing communication by size."""
+        self.rank = dist.get_rank()
+        world = dist.get_world_size()
+        params = self.param_groups[0]["params"]
+        self.shards = [[] for _ in range(world)]
+        sizes = [0] * world
+        for p in sorted(params, key=torch.Tensor.numel, reverse=True):
+            owner = min(range(world), key=sizes.__getitem__)
+            self.shards[owner].append(p)
+            sizes[owner] += p.numel()
+        self.capacity = max(sizes)
+        local = set(self.shards[self.rank])
+        for p in list(self.state):
+            if p not in local:
+                del self.state[p]
+
+    def _gather(self, tensors, capacity):
+        sample = self.param_groups[0]["params"][0]
+        send = sample.new_zeros(capacity)
+        if tensors:
+            torch.cat(
+                [t.reshape(-1) for t in tensors],
+                out=send[: sum(t.numel() for t in tensors)],
+            )
+        recv = sample.new_empty(len(self.shards), capacity)
+        dist.all_gather_into_tensor(recv.view(-1), send)
+        return recv
+
+    def checkpoint_state(self):
+        """Collect portable optimizer state on save, including never-used parameters."""
+        result = self.state_dict()
+        if not hasattr(self, "shards"):
+            return result
+        group = self.param_groups[0]
+        params = group["params"]
+        indices = dict(zip(params, result["param_groups"][0]["params"], strict=True))
+        keys = (
+            ["momentum_buffer", "radius"] if group["hyperball"] else ["momentum_buffer"]
+        )
+        shard = self.shards[self.rank]
+        flags = params[0].new_tensor([p in self.state for p in shard])
+        values = [self.state[p][key] for p in shard if p in self.state for key in keys]
+        data = self._gather(
+            [flags, *values], self.capacity + 2 * max(map(len, self.shards))
+        )
+        if self.rank == 0:
+            for row, shard in zip(data, self.shards, strict=True):
+                offset = len(shard)
+                for p, active in zip(shard, row[:offset].tolist(), strict=True):
+                    if active:
+                        state = {}
+                        for key in keys:
+                            size = p.numel() if key == "momentum_buffer" else 1
+                            state[key] = row[offset : offset + size].view(
+                                p.shape if key == "momentum_buffer" else ()
+                            )
+                            offset += size
+                        result["state"][indices[p]] = state
+        return result
+
     @torch.no_grad()
     def step(self, closure=None):
         loss = closure() if closure is not None else None
         for group in self.param_groups:
             lr = group["lr"]
-            for param in group["params"]:
+            for param in (
+                self.shards[self.rank] if hasattr(self, "shards") else group["params"]
+            ):
                 if param.grad is None:
                     continue
                 state = self.state[param]
@@ -66,6 +130,19 @@ class Muon(torch.optim.Optimizer):
                 else:
                     scale = max(1, param.shape[-2] / param.shape[-1]) ** 0.5
                     param.add_(update.to(param.dtype), alpha=-lr * scale)
+        if hasattr(self, "shards"):
+            gathered = self._gather(self.shards[self.rank], self.capacity)
+            params, updates = [], []
+            for rank, shard in enumerate(self.shards):
+                if rank != self.rank and shard:
+                    sizes = [p.numel() for p in shard]
+                    parts = gathered[rank, : sum(sizes)].split(sizes)
+                    params.extend(shard)
+                    updates.extend(
+                        v.view_as(p) for v, p in zip(parts, shard, strict=True)
+                    )
+            if params:
+                torch._foreach_copy_(params, updates)
         return loss
 
 

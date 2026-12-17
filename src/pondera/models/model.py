@@ -295,6 +295,7 @@ class PonderaModel(nn.Module):
         if self.internals is not None:
             self.internals.rms("residual/embedding", residual)
         offset = 0
+        saved_stacks = 0
 
         for segment, (size, count) in enumerate(
             zip(self.segment_sizes, self.repetitions, strict=True)
@@ -343,12 +344,13 @@ class PonderaModel(nn.Module):
                         and self.internals is None
                         and input_ids.numel()
                     ):
-                        # The 64-channel scan leaves room for the first
-                        # traversal of each segment's stack, including the loop.
+                        # Bound saved stack activations on full 64K packs.
                         attention = self.blocks[index].attention
                         keep = pass_index == 0 and (
-                            segment == 0 or attention.head_dim == 64
+                            segment == 0
+                            or (attention.head_dim == 64 and saved_stacks < 12)
                         )
+                        saved_stacks += int(keep)
                         residual, cache = self._block(*args, keep_stack=keep)
                     elif recompute:
                         residual, cache = checkpoint(
@@ -418,11 +420,13 @@ class PonderaModel(nn.Module):
         cu_seqlens,
         *,
         navigation_reads=None,
+        stack_plan=None,
         host_tokens=None,
         labels=None,
     ):
-        stack_plan = None
-        if self.kda_stack_heads or (self.navigation and navigation_reads is None):
+        if (self.kda_stack_heads and stack_plan is None) or (
+            self.navigation and navigation_reads is None
+        ):
             table = self._navigation_table
             if table is None:
                 raise ValueError("Bind the model tokenizer before using trace topology")
@@ -435,7 +439,7 @@ class PonderaModel(nn.Module):
                 raise ValueError("Expected one host token per input token")
             if self.navigation and navigation_reads is None:
                 navigation_reads = self.prepare_navigation(host_np, cu_seqlens)
-            if self.kda_stack_heads:
+            if self.kda_stack_heads and stack_plan is None:
                 stack_plan = prepare_stack_kda(
                     host_np, cu_seqlens, table, input_ids.device
                 )
