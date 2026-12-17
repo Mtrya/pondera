@@ -201,6 +201,7 @@ class GenerationTests(unittest.TestCase):
                     path,
                 )
                 predictor = load_checkpoint(path)
+            unbound = model
             model = predictor.model
             receivers, senders = model.prepare_navigation(
                 packed.numpy(), [0, length, 2 * length]
@@ -213,6 +214,14 @@ class GenerationTests(unittest.TestCase):
             self.assertEqual(
                 senders[[0, 2]].tolist(),
                 [[first, first + 1], [length + first, length + first + 1]],
+            )
+            torch.testing.assert_close(
+                unbound(
+                    packed,
+                    [0, length, 2 * length],
+                    navigation_reads=(receivers, senders),
+                ),
+                model(packed, [0, length, 2 * length]),
             )
             full = model(document, [0, length])
             torch.testing.assert_close(

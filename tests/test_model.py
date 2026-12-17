@@ -568,7 +568,12 @@ def stack_trace():
     paths = [root[: t + 1] for t in root]
     reads, positions = set(), {}
     dictionary = MergeDictionary(
-        [(move("d2d4"), move("d7d5")), (REPETITION, move("e7e5"))]
+        [
+            (move("d2d4"), move("d7d5")),
+            (REPETITION, move("e7e5")),
+            (BACK, move("c7c5")),
+            (RESET, move("d2d4")),
+        ]
     )
 
     def token(name, atom, prefix, *, read=False):
@@ -593,9 +598,9 @@ def stack_trace():
     nf3 = token("nf3", move("g1f3"), e5)
     token("value", VALUE + 2, nf3)
     token("back_to_e5", BACK, e5, read=True)
-    token("back_to_e4", BACK, e4, read=True)
-    c5 = token("c5", move("c7c5"), e4)
+    c5 = token("c5", dictionary.token_id(2), e4)
     token("c5_value", VALUE + 3, c5)
+    token("reset_move", dictionary.token_id(3), root)
     token("reset", RESET, root, read=True)
     for i in range(7):
         token(f"reset_{i}", RESET, root, read=True)
@@ -759,6 +764,19 @@ class StackTopologyTests(unittest.TestCase):
                     from_saved, alternative_full[-1:], rtol=3e-5, atol=5e-6
                 )
 
+    def test_host_tokens_must_match_packed_input(self):
+        model = PonderaModel(
+            **{
+                **MODEL,
+                "vocab_size": CHESS_VOCAB_SIZE + len(self.dictionary),
+                "kda_stack_heads": 2,
+            }
+        )
+        model.bind_tokenizer(self.dictionary)
+        for size in (1, 3):
+            with self.assertRaises(ValueError):
+                model(self.ids[:2], [0, 2], host_tokens=self.ids[:size])
+
     def test_topology_validation(self):
         config = {key: value for key, value in MODEL.items() if key != "vocab_size"}
         for heads in (-1, config["num_heads"] + 1, True):
@@ -848,6 +866,23 @@ class NPUAttentionTests(unittest.TestCase):
         torch.set_num_threads(1)
         torch.manual_seed(640)
 
+    def test_loop_message_with_shared_inverse_rms(self):
+        from pondera.models.loop_message import LoopMessage
+
+        module = LoopMessage(32).to(self.device)
+        current, a, b = torch.randn(3, 5, 32, device=self.device).unbind()
+        scale = torch.ones(1, device=self.device, requires_grad=True)
+        shared = module(current, ((a, scale), (b, scale)))
+        rows = scale.expand(5).contiguous()
+        expanded = module(current, ((a, rows), (b, rows)))
+        torch.testing.assert_close(shared, expanded, atol=1e-5, rtol=1e-4)
+        torch.testing.assert_close(
+            torch.autograd.grad(shared.sum(), scale),
+            torch.autograd.grad(expanded.sum(), scale),
+            atol=1e-5,
+            rtol=1e-4,
+        )
+
     def test_fused_gqa_forward_gradients_and_isolation(self):
         cu = torch.tensor([0, 1, 4, 21, 150], dtype=torch.int32)
         for dtype in (torch.float16, torch.bfloat16):
@@ -915,7 +950,8 @@ class NPUAttentionTests(unittest.TestCase):
 
 
 @unittest.skipUnless(
-    os.environ.get("TRITON_INTERPRET") == "1" or hasattr(torch, "npu"),
+    os.environ.get("TRITON_INTERPRET") == "1"
+    or (hasattr(torch, "npu") and torch.npu.is_available()),
     "Triton interpreter or Ascend required",
 )
 class TrainingKernelTest(unittest.TestCase):

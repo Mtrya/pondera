@@ -367,7 +367,7 @@ class PonderaModel(nn.Module):
         self, input_ids, cu_seqlens, *, navigation_reads=None, host_tokens=None
     ):
         stack_plan = None
-        if self.needs_tokenizer:
+        if self.kda_stack_heads or (self.navigation and navigation_reads is None):
             table = self._navigation_table
             if table is None:
                 raise ValueError("Bind the model tokenizer before using trace topology")
@@ -376,6 +376,8 @@ class PonderaModel(nn.Module):
                 if host_tokens is None
                 else np.asarray(host_tokens)
             )
+            if host_np.shape != input_ids.shape:
+                raise ValueError("Expected one host token per input token")
             if self.navigation and navigation_reads is None:
                 navigation_reads = self.prepare_navigation(host_np, cu_seqlens)
             if self.kda_stack_heads:

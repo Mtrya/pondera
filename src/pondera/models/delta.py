@@ -48,21 +48,25 @@ def delta_attention(
     prepared,
     cache=None,
     output_final_state=False,
-    incremental=None,
+    *,
+    stack_step=False,
 ):
     """Run KDA over packed documents or a cached token."""
     cu_cpu, cu_device = prepared
     # FLA recurrent decode is inference-only. Keep differentiable single-step
     # stack writes on the FP32 recurrence, even on accelerators.
     if q.device.type in ("cuda", "npu") and not (
-        incremental and torch.is_grad_enabled()
+        stack_step and torch.is_grad_enabled()
     ):
         from fla.ops.kda import chunk_kda, fused_recurrent_kda
 
-        if incremental is None:
-            incremental = not torch.is_grad_enabled() and (
-                cache is not None or q.dtype == torch.float32
-            )
+        # Explicit stack steps use the same rounded normalized vectors as prefill.
+        if stack_step:
+            q, k = (_l2_normalize_fp32(x).to(x.dtype) for x in (q, k))
+        incremental = stack_step or (
+            not torch.is_grad_enabled()
+            and (cache is not None or q.dtype == torch.float32)
+        )
         options = {} if incremental else {"cu_seqlens_cpu": cu_cpu}
         output, state = (fused_recurrent_kda if incremental else chunk_kda)(
             q=q.unsqueeze(0),
@@ -73,7 +77,7 @@ def delta_attention(
             initial_state=cache,
             output_final_state=output_final_state,
             cu_seqlens=cu_device,
-            use_qk_l2norm_in_kernel=True,
+            use_qk_l2norm_in_kernel=not stack_step,
             **options,
         )
         return output.squeeze(0), state
@@ -267,9 +271,12 @@ class KimiDeltaAttention(RecurrentAttention):
             stacks = stack.chunk(3, dim=1)
         else:
             stacks = [
-                F.silu((F.pad(t, (0, 0, 1, 0))[plan.conv_ancestors] * w.T).sum(1)).to(
-                    t.dtype
-                )
+                F.silu(
+                    (
+                        F.pad(t.float(), (0, 0, 1, 0))[plan.conv_ancestors]
+                        * w.T.float()
+                    ).sum(1)
+                ).to(t.dtype)
                 for t, w in zip(raw_stack, weights, strict=True)
             ]
         vectors = list(stacks)
@@ -325,7 +332,7 @@ class KimiDeltaAttention(RecurrentAttention):
             position,
             cursor,
             frames[cursor.root],
-            {frame[-1]: frames[frame[-1]] for frame in cursor.frames if frame},
+            {tip: frames[tip] for tip in cursor.frames},
             frames[cursor.final_tip] if cursor.final else None,
         )
 
@@ -374,7 +381,7 @@ class KimiDeltaAttention(RecurrentAttention):
                 prepared,
                 stack_state,
                 output_final_state=True,
-                incremental=True,
+                stack_step=True,
             )
             frames[position] = state, tuple(stack_tails)
         elif stack_state is None:

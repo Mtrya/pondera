@@ -10,9 +10,15 @@ import torch
 from pondera.models.navigation import BACK, BOARD, ENTER, FINAL, RESET, ROOT
 
 
-def _moves(ops, in_board):
+def _action(ops, in_board):
+    # Reduce a composite to pops of earlier frames, then surviving moves.
+    # None for pops clears the path. None for moves means a read-only return.
+    pops = 0
+    returned = False
     moves = 0
     for op in ops:
+        if op == FINAL:
+            return 0, -FINAL, False
         if op == ROOT:
             in_board = False
         elif in_board:
@@ -21,25 +27,33 @@ def _moves(ops, in_board):
             in_board = True
         elif op == ENTER:
             moves += 1
-    return moves, in_board
+        elif op == RESET:
+            pops, moves, returned = None, 0, True
+        elif op == BACK:
+            returned = True
+            if moves:
+                moves -= 1
+            elif pops is not None:
+                pops += 1
+    return pops, None if returned and not moves else moves, in_board
 
 
 @dataclass
 class StackCursor:
     root_done: bool = False
     root: int = -1
-    frames: list[list[int]] = field(default_factory=list)
+    frames: list[int] = field(default_factory=list)
     in_board: bool = True
     final: bool = False
     final_tip: int = -1
 
     def copy(self):
         cursor = copy(self)
-        cursor.frames = [frame.copy() for frame in self.frames]
+        cursor.frames = self.frames.copy()
         return cursor
 
     def _top_token(self):
-        return next((frame[-1] for frame in reversed(self.frames) if frame), self.root)
+        return self.frames[-1] if self.frames else self.root
 
     def consume(self, index: int, ops: tuple[int, ...]) -> tuple[int, bool]:
         if not self.root_done:
@@ -60,28 +74,19 @@ class StackCursor:
             parent = self.final_tip
             self.final_tip = index
             return parent, True
-        if BACK in ops:
-            self.in_board = False
-            if self.frames:
-                self.frames.pop()
-            return self._top_token(), False
-        if RESET in ops:
-            self.in_board = False
+        pops, moves, self.in_board = _action(ops, self.in_board)
+        if pops is None:
             self.frames.clear()
-            return self.root, False
-
-        moves, self.in_board = _moves(ops, self.in_board)
+        elif pops:
+            del self.frames[-pops:]
+        parent = self._top_token()
+        if moves is None or not (moves or self.frames):
+            return parent, False
         if moves:
-            parent = self._top_token()
-            self.frames.append([index])
-            self.frames.extend([] for _ in range(moves - 1))
-            return parent, True
-
-        if self.frames:
-            parent = self._top_token()
-            self.frames[-1].append(index)
-            return parent, True
-        return self.root, False
+            self.frames.extend([index] * moves)
+        else:
+            self.frames[-1] = index
+        return parent, True
 
 
 MAX_SEG_LEN = 4
@@ -233,19 +238,10 @@ def _stack_kda_plan(parent, write, device, retain=()):
 @lru_cache(maxsize=2)
 def _packed_ops(table):
     # Resolve composites for both possible board contexts once per vocabulary.
-    def action(ops, board):
-        if FINAL in ops:
-            return -FINAL, False
-        if BACK in ops:
-            return -BACK, False
-        if RESET in ops:
-            return -RESET, False
-        return _moves(ops, board)
-
     unique = set(table)
     contexts = []
     for board in (False, True):
-        lookup = {ops: action(ops, board) for ops in unique}
+        lookup = {ops: _action(ops, board) for ops in unique}
         contexts.append(tuple(map(lookup.__getitem__, table)))
     return tuple(ROOT in ops for ops in table), contexts
 
@@ -267,31 +263,29 @@ def prepare_stack_kda(tokens, boundaries, table, device):
         board = False
         tip = root
         for t in range(root + 1, stop):
-            moves, board = actions[board][tokens[t]]
-            if moves < 0:
-                if moves == -FINAL:
-                    parent[t] = root
-                    for u in range(t + 1, stop):
-                        if FINAL in table[tokens[u]]:
-                            parent[u] = root
-                    break
-                if moves == -RESET:
-                    saved.clear()
-                    tip = root
-                elif saved:
-                    tip = saved.pop()
-                parent[t] = tip
+            pops, moves, board = actions[board][tokens[t]]
+            if moves == -FINAL:
+                parent[t] = root
+                for u in range(t + 1, stop):
+                    if FINAL in table[tokens[u]]:
+                        parent[u] = root
+                break
+            if pops is None:
+                saved.clear()
+                tip = root
+            elif pops and saved:
+                depth = max(0, len(saved) - pops)
+                tip = saved[depth]
+                del saved[depth:]
+            parent[t] = tip
+            if moves is None or not (moves or saved):
                 write[t] = 0
-            elif moves or saved:
-                parent[t] = tip
+            else:
                 if moves:
                     saved.append(tip)
                     if moves > 1:
                         saved.extend([t] * (moves - 1))
                 tip = t
-            else:
-                parent[t] = root
-                write[t] = 0
     return _stack_kda_plan(
         np.asarray(parent, dtype=np.int64), np.frombuffer(write, dtype=bool), device
     )[0]
@@ -303,7 +297,7 @@ def prepare_stack_kda_prefill(tokens, table, device):
         *_stack_links(tokens, 0, len(tokens), table, cursor), strict=True
     )
     # End a segment at any state that must remain available for a future pop.
-    tips = [cursor.root, *(frame[-1] for frame in cursor.frames if frame)]
+    tips = [cursor.root, *dict.fromkeys(cursor.frames)]
     if cursor.final:
         tips.append(cursor.final_tip)
     plan, segments = _stack_kda_plan(

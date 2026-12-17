@@ -1,13 +1,28 @@
 """Delta-memory arithmetic, document isolation and cached/full equivalence."""
 
 import unittest
+from importlib.util import find_spec
 from itertools import accumulate
 
 import torch
 
-from pondera.models.delta import KimiDeltaAttention, _l2_normalize_fp32, delta_recurrent
+from pondera.models.delta import (
+    KimiDeltaAttention,
+    _l2_normalize_fp32,
+    delta_attention,
+    delta_recurrent,
+)
+from pondera.models.memory import convolution_step
 from pondera.models.navigation import BACK, BOARD, ENTER, RESET, ROOT
 from pondera.models.stack_topology import prepare_stack_kda, prepare_stack_kda_prefill
+
+
+def accelerator():
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        return "npu"
+    if torch.cuda.is_available():
+        return "cuda"
+    raise unittest.SkipTest("CUDA or Ascend required")
 
 
 class DeltaTests(unittest.TestCase):
@@ -88,7 +103,23 @@ class DeltaTests(unittest.TestCase):
             tol = 0.02 if actual.dtype == torch.bfloat16 else 1e-4
             torch.testing.assert_close(a, b, atol=tol, rtol=tol)
 
+    def test_cached_bf16_convolution_keeps_small_differences(self):
+        # (1 + 2^-7)^2 - (1 + 2^-6) = 2^-14 before SiLU.
+        window = torch.tensor(
+            [[0], [0], [1 + 2**-7], [1 + 2**-6]], dtype=torch.bfloat16
+        )
+        weight = torch.tensor([[[0, 0, 1 + 2**-7, -1]]], dtype=torch.bfloat16)
+        result, _ = convolution_step(window[-1:], weight, window[:-1])
+        expected = torch.nn.functional.silu(torch.tensor([[2**-14]])).bfloat16()
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
     def test_stack_unbranched_documents_and_extreme_decay(self):
+        self.check_unbranched("cpu")
+
+    def test_accelerator_stack_gradients(self):
+        self.check_unbranched(accelerator())
+
+    def check_unbranched(self, device):
         for lengths, d, dtype in (
             ((3, 2), 88, torch.float32),
             ((4,), 88, torch.bfloat16),
@@ -96,7 +127,7 @@ class DeltaTests(unittest.TestCase):
         ):
             n = sum(lengths)
             boundaries = [0, *accumulate(lengths)]
-            plan = prepare_stack_kda([BOARD] * n, boundaries, self.table, "cpu")
+            plan = prepare_stack_kda([BOARD] * n, boundaries, self.table, device)
             attention = KimiDeltaAttention(d * 2, 2, 1, stack_heads=2)
             q, k, v = [
                 torch.randn(n, 2, d, dtype=dtype, requires_grad=True) for _ in range(3)
@@ -105,7 +136,9 @@ class DeltaTests(unittest.TestCase):
             g[1, :, ::2] = -1000
             beta = torch.rand(n, 2, requires_grad=True)
             inputs = q, k, v, g.requires_grad_(), beta
-            actual, _ = attention._stack_memory(inputs, plan)
+            actual, _ = attention._stack_memory(
+                tuple(z.to(device) for z in inputs), plan
+            )
             q, k = (_l2_normalize_fp32(z).to(dtype) for z in (q, k))
             expected = torch.cat(
                 [
@@ -113,7 +146,32 @@ class DeltaTests(unittest.TestCase):
                     for a, b in zip(boundaries[:-1], boundaries[1:], strict=True)
                 ]
             ).to(dtype)
-            self.check_stack_gradients(actual, expected, inputs)
+            self.check_stack_gradients(actual.cpu(), expected, inputs)
+
+    @torch.no_grad()
+    def test_bf16_stack_write_matches_prefill_state(self):
+        device = accelerator()
+        if find_spec("fla") is None:
+            self.skipTest("Fused recurrent KDA requires FLA")
+        attention = KimiDeltaAttention(88, 1, 1, stack_heads=1)
+        key = torch.zeros(1, 1, 88, device=device, dtype=torch.bfloat16)
+        key[..., :2] = 1
+        inputs = (
+            key,
+            key,
+            torch.ones_like(key),
+            torch.zeros_like(key).float(),
+            torch.ones(1, 1, device=device),
+        )
+        plan, _, _ = prepare_stack_kda_prefill([ROOT], self.table, device)
+        _, prefill = attention._stack_memory(inputs, plan, save=True)
+        _, step = delta_attention(
+            *inputs,
+            attention.prepare([0, 1], device),
+            output_final_state=True,
+            stack_step=True,
+        )
+        torch.testing.assert_close(step, prefill, atol=0, rtol=0)
 
     def test_prefill_retains_active_states_and_their_gradients(self):
         tokens = [ROOT, ENTER, ENTER, BACK, ENTER]

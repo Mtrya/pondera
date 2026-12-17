@@ -7,8 +7,8 @@ from torch.nn import functional as F
 
 def convolution_step(x, weight, history):
     window = torch.cat((history, x), dim=0)
-    result = F.silu((window.T * weight.squeeze(1)).sum(-1)).unsqueeze(0)
-    return result, window[-3:]
+    result = F.silu((window.T.float() * weight.squeeze(1).float()).sum(-1)).unsqueeze(0)
+    return result.to(x.dtype), window[-3:]
 
 
 class CausalConvolution(nn.Conv1d):

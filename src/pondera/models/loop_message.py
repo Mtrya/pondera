@@ -49,7 +49,12 @@ class LoopMessage(nn.Module):
             and len(previous) == 2
             and current.ndim == 2
             and current.numel()
+            and current.shape[1] == self.query.numel()
             and current.shape[1] <= 1024
+            and all(
+                value.shape == current.shape and inverse.shape == current.shape[:1]
+                for value, inverse in previous
+            )
             and all(
                 t.dtype == torch.float32 and t.is_contiguous()
                 for t in (
