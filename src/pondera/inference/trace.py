@@ -253,14 +253,12 @@ class Predictor:
         )
 
 
-def load_checkpoint(path, device="cpu", *, loop_repetitions=None):
+def load_checkpoint(path, device="cpu"):
     state = torch.load(path, map_location="cpu", weights_only=True)
     if state["arch"] != PonderaModel.architecture:
         raise ValueError(f"Unsupported checkpoint architecture: {state['arch']}")
     model = PonderaModel(**state["model_config"])
     model.load_state_dict(state["model_state_dict"])
-    if loop_repetitions is not None:
-        model.override_repetitions(loop_repetitions)
     identity = state.get("tokenizer_identity", {})
     grammar = identity.get("grammar_version")
     if grammar != TRACE_GRAMMAR_VERSION:
@@ -279,6 +277,4 @@ def load_checkpoint(path, device="cpu", *, loop_repetitions=None):
         if key in state
     }
     metadata["tokenizer_identity"] = identity
-    if model.loop_segments:
-        metadata["segment_repetitions"] = model.repetitions
     return Predictor(model.to(device).eval(), dictionary, metadata)

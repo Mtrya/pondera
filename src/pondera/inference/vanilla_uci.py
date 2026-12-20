@@ -44,17 +44,15 @@ def main():
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--reasoning-tokens", type=int, default=0)
-    parser.add_argument("--loop-repetitions", type=int)
     args = parser.parse_args()
     if args.reasoning_tokens < 0:
         parser.error("--reasoning-tokens must be nonnegative")
     picker = partial(pick_with_reasoning, reasoning_tokens=args.reasoning_tokens)
-    load = partial(load_checkpoint, loop_repetitions=args.loop_repetitions)
     if args.device.split(":", 1)[0] == "npu":
         import torch_npu
 
         torch_npu.npu.set_device(args.device)
-    serve(args.checkpoint, args.device, load=load, pick=picker)
+    serve(args.checkpoint, args.device, load=load_checkpoint, pick=picker)
 
 
 if __name__ == "__main__":
