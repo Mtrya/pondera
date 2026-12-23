@@ -61,7 +61,7 @@ Resilience and publication follow a strict ledger contract ([progress.py](../src
 | Int16 | `repetition`, `teacher_depth`, `teacher_width`, `mate_distance` |
 | Float32 | `final_value` |
 
-Local shards also store four machine-only columns (`root_id`, `split`, `trace_atom_ids`, `trace_atom_count`) omitted from the Hugging Face projection. `DATA_FORMAT_VERSION` is 14, `TRACE_GRAMMAR_VERSION` is 3, and `PACKED_FORMAT_VERSION` is 4.
+Local shards also store four machine-only columns (`root_id`, `split`, `trace_atom_ids`, `trace_atom_count`) omitted from the Hugging Face projection.
 
 ### 1.4 Fit the merge dictionary and encode (`encode`)
 
@@ -100,17 +100,17 @@ flowchart LR
     pres --> row["Row output<br/>trace_atom_ids + trace_text + synthesis"]
 ```
 
-### 2.1 Root framing, base atoms, and trace grammar (v3)
+### 2.1 Root framing, base atoms, and trace grammar
 
 **Perspective framing.** Every document is encoded in the root player's canonical frame: a Black-to-move position and its exact White-to-move mirror produce token-for-token identical board observations (root prefix and interior `BOARD` snapshots) and corresponding move coordinates. The full documents are not identical, because search width/depth, presentation, and synthesis draws are seeded by the absolute root id. When Black is to move at the root, the root board prefix (`encode_root_board`), every interior `BOARD` snapshot (`mirror_board_tokens`), and every move coordinate (`reflect_uci`) are rank-mirrored with piece colors, castling rights (`KQ <-> kq`), en passant squares, and side-to-move (`w <-> b`) swapped, and board atoms are kept in canonical `a1..h8` and `K Q k q` order. Thus the model always plays "up the board" as the uppercase mover (`meta:side:w` at the root and even plies, `meta:side:b` at odd plies). `trace_text` and `final_move` always use absolute SAN and absolute UCI.
 
 **Board prefix.** Every training document begins with the root position encoded by `encode_root_board(fen, repetition)` ([vocabulary.py](../src/pondera/chess/vocabulary.py), [codec.py](../src/pondera/chess/codec.py)): up to 32 occupied `(square, piece)` atoms in canonical `a1..h8` order plus 8 metadata atoms (`side`, four castling rights in `K Q k q` order, en passant square, halfmove clock capped at 100, and repetition count capped at 5). `trace_atom_ids` stores the trace starting immediately after this root board prefix.
 
-**Trace operations and grammar v3.** A single rule-checked state machine (`_TraceState` behind `TraceWriter` and `replay` in [trace.py](../src/pondera/data/trace.py)) defines valid token sequences:
+**Trace operations and grammar.** A single rule-checked state machine (`_TraceState` behind `TraceWriter` and `replay` in [trace.py](../src/pondera/data/trace.py)) defines valid token sequences:
 
 | Atom / family | Role in the thought tree |
 | --- | --- |
-| `DEPTH` | Optional marker at the root that opens a new search round and resets the root's per-round sibling records. Grammar v3 also allows thought to begin directly with a legal root `MOVE` (an implicit first round). |
+| `DEPTH` | Optional marker at the root that opens a new search round and resets the root's per-round sibling records. Thought may also begin directly with a legal root `MOVE` (an implicit first round). |
 | `MOVE` | Push a legal board move from the current node into its child. |
 | `VALUE` (20 bins) / `MATE_WIN` / `MATE_LOSS` | Conclude the current node with an exact evaluation from the root player's perspective. Value bins quantize `(W − L) / 1000` in `[-1, 1]`; mate tokens record UCI move distance (`win` rounds plies up before halving, `loss` truncates toward zero). Writing a root evaluation closes the current round. |
 | `REFUTED` | Immediately conclude a freshly entered non-root child without expanding it, asserting it failed to beat at least one other already-evaluated exact sibling at the same parent. |
