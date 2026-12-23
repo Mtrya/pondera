@@ -24,8 +24,12 @@ from pondera.chess.vocabulary import (
 )
 from pondera.data.trace import TRACE_GRAMMAR_VERSION
 from pondera.inference.trace import (
+    CONFIG_FILE,
+    TOKENIZER_FILE,
+    WEIGHTS_FILE,
     Predictor,
     _DecodeState,
+    export_checkpoint,
     load_checkpoint,
     parse_answer,
 )
@@ -380,6 +384,121 @@ class GenerationTests(unittest.TestCase):
                     )
                     with self.assertRaises(ValueError):
                         load_checkpoint(path)
+
+    def test_export_and_reload_safetensors_bundle_matches_pth(self):
+        torch.manual_seed(640)
+        dictionary = MergeDictionary([(BACK, VALUE + 10)])
+        config = dict(
+            segments=[
+                {"blocks": [{"attention": "kda", "group_end": True}]},
+                {
+                    "repeat": 2,
+                    "blocks": [
+                        "kda",
+                        {"attention": "softmax", "navigation": True, "group_end": True},
+                    ],
+                },
+                {"blocks": [{"attention": "softmax"}]},
+            ],
+            block_attn_res=True,
+            hidden_size=16,
+            intermediate_size=32,
+            num_heads=2,
+            num_kv_heads=1,
+            vocab_size=CHESS_VOCAB_SIZE + 1,
+        )
+        model = PonderaModel(**config)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            pth = root / "checkpoint.pth"
+            torch.save(
+                dict(
+                    arch=model.architecture,
+                    model_config=config,
+                    model_state_dict=model.state_dict(),
+                    optimizer_state_dicts={"dummy": [1, 2, 3]},
+                    update=42,
+                    presented_documents=1000,
+                    tokenizer_identity={
+                        "grammar_version": TRACE_GRAMMAR_VERSION,
+                        "merge_entries": dictionary.entries,
+                    },
+                ),
+                pth,
+            )
+            bundle = export_checkpoint(pth, root / "export")
+            self.assertTrue((bundle / WEIGHTS_FILE).is_file())
+            self.assertTrue((bundle / CONFIG_FILE).is_file())
+            self.assertTrue((bundle / TOKENIZER_FILE).is_file())
+
+            from_pth = load_checkpoint(pth)
+            from_bundle = Predictor.from_pretrained(bundle)
+            torch.testing.assert_close(
+                from_bundle.decision_logits(rules.STARTING_FEN, reasoning_tokens=2),
+                from_pth.decision_logits(rules.STARTING_FEN, reasoning_tokens=2),
+                rtol=0.0,
+                atol=0.0,
+            )
+            self.assertEqual(
+                from_bundle.generate(
+                    rules.STARTING_FEN, reasoning_tokens=2, answer_tokens=4
+                ).tokens,
+                from_pth.generate(
+                    rules.STARTING_FEN, reasoning_tokens=2, answer_tokens=4
+                ).tokens,
+            )
+
+    def test_stream_matches_generate_and_enforces_legal_decision_and_seed(self):
+        predictor = Predictor(self.model(), MergeDictionary(), {})
+        steps = list(
+            predictor.stream(rules.STARTING_FEN, reasoning_tokens=2, answer_tokens=3)
+        )
+        generated = predictor.generate(
+            rules.STARTING_FEN, reasoning_tokens=2, answer_tokens=3
+        )
+        self.assertEqual([step.token for step in steps], generated.tokens)
+        self.assertTrue(steps[-1].done)
+        self.assertEqual(steps[-1].generation.tokens, generated.tokens)
+        self.assertFalse(any(step.done for step in steps[:-1]))
+
+        legal = predictor.generate(
+            rules.STARTING_FEN,
+            reasoning_tokens=1,
+            answer_tokens=3,
+            legal_decision=True,
+        )
+        self.assertTrue(legal.answer.move_legal)
+
+        torch.manual_seed(640)
+        random_model = PonderaModel(
+            segments=[{"blocks": ["softmax"]}],
+            hidden_size=16,
+            intermediate_size=32,
+            num_heads=2,
+            num_kv_heads=1,
+            vocab_size=CHESS_VOCAB_SIZE,
+        )
+        sampled_predictor = Predictor(random_model, MergeDictionary(), {})
+        first = sampled_predictor.generate(
+            rules.STARTING_FEN,
+            reasoning_tokens=4,
+            answer_tokens=4,
+            temperature=0.9,
+            top_p=0.9,
+            seed=123,
+            legal_decision=True,
+        )
+        second = sampled_predictor.generate(
+            rules.STARTING_FEN,
+            reasoning_tokens=4,
+            answer_tokens=4,
+            temperature=0.9,
+            top_p=0.9,
+            seed=123,
+            legal_decision=True,
+        )
+        self.assertEqual(first.tokens, second.tokens)
+        self.assertTrue(first.answer.move_legal)
 
 
 if __name__ == "__main__":

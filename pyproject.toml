@@ -13,6 +13,7 @@ dependencies = [
     "numpy>=2.4.2",
     "orjson>=3.13,<4",
     "pyarrow>=26,<27",
+    "safetensors>=0.4.5",
     "swanlab>=0.10.6,<0.11",
     "torch>=2.10.0,<2.11",
 ]

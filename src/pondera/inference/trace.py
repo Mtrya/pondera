@@ -1,9 +1,14 @@
-"""Architecture-independent autoregressive generation and FINAL answer parsing."""
+"""Architecture-independent autoregressive generation, streaming, and checkpoint IO."""
 
+import json
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import torch
+from huggingface_hub import hf_hub_download
+from safetensors.torch import load_file as load_safetensors
+from safetensors.torch import save_file as save_safetensors
 
 from pondera.chess import _rules as rules
 from pondera.chess.codec import decode_value_token, encode_root_board
@@ -18,11 +23,16 @@ from pondera.chess.vocabulary import (
     MATE_WIN,
     MOVE,
     PAD,
+    UCI_MOVE_TO_IDX,
     VALUE,
     VALUE_BINS,
 )
 from pondera.data.trace import TRACE_GRAMMAR_VERSION
 from pondera.models import PonderaModel
+
+WEIGHTS_FILE = "model.safetensors"
+CONFIG_FILE = "config.json"
+TOKENIZER_FILE = "tokenizer.json"
 
 
 @dataclass
@@ -137,6 +147,51 @@ def parse_answer(tokens, dictionary, fen, repetition=1):
     return answer
 
 
+def legal_root_move_tokens(fen) -> list[int]:
+    """Return canonical vocabulary token ids for all legal board moves at ``fen``."""
+    position = rules.Board(fen)
+    tokens = []
+    for move in position.legal_moves:
+        uci = move.uci()
+        framed = reflect_uci(uci) if not position.turn else uci
+        if framed in UCI_MOVE_TO_IDX:
+            tokens.append(MOVE + UCI_MOVE_TO_IDX[framed])
+    if not tokens:
+        raise ValueError("No legal move has a vocabulary token")
+    return sorted(tokens)
+
+
+def _sample_token(
+    logits, *, temperature=0.0, top_p=1.0, generator=None, allowed_tokens=None
+) -> int:
+    if temperature < 0.0:
+        raise ValueError("Require nonnegative temperature")
+    if not 0.0 < top_p <= 1.0:
+        raise ValueError("Require top_p in (0, 1]")
+    if allowed_tokens is not None:
+        index = torch.tensor(allowed_tokens, dtype=torch.long, device=logits.device)
+        subset = logits[index]
+        chosen = _sample_token(
+            subset, temperature=temperature, top_p=top_p, generator=generator
+        )
+        return allowed_tokens[chosen]
+    if temperature == 0.0:
+        return int(logits.argmax())
+    scaled = logits.float().cpu() / temperature
+    if top_p < 1.0:
+        sorted_logits, sorted_indices = torch.sort(scaled, descending=True)
+        probs = torch.softmax(sorted_logits, dim=-1)
+        cumulative = torch.cumsum(probs, dim=-1)
+        keep = (cumulative - probs) < top_p
+        keep[0] = True
+        filtered = probs.where(keep, torch.zeros_like(probs))
+        filtered = filtered / filtered.sum()
+        picked = int(torch.multinomial(filtered, 1, generator=generator).item())
+        return int(sorted_indices[picked].item())
+    probs = torch.softmax(scaled, dim=-1)
+    return int(torch.multinomial(probs, 1, generator=generator).item())
+
+
 @dataclass
 class Generation:
     tokens: list[int]
@@ -148,6 +203,18 @@ class Generation:
     stop: str
     seconds: float
     expanded_atoms: int
+
+
+@dataclass(frozen=True)
+class StreamStep:
+    token: int
+    atoms: tuple[int, ...]
+    phase: str
+    forced: bool
+    reasoning_tokens: int
+    answer_tokens: int
+    done: bool = False
+    generation: Generation | None = None
 
 
 @dataclass
@@ -162,104 +229,310 @@ class Predictor:
     dictionary: MergeDictionary
     metadata: dict
 
+    @classmethod
+    def from_pretrained(cls, source, device="cpu", *, revision=None):
+        """Load a predictor from a local checkpoint, export directory, or HF repo id."""
+        return load_checkpoint(source, device=device, revision=revision)
+
     def _next_logits(self, prefix, tokens, state):
         device = next(self.model.parameters()).device
         context = prefix + tokens
-        # Cached attention supports one new token at a time. Inserting FINAL
-        # can leave two unseen tokens; prefill that context together so neither
-        # token attends to its future. A replaced reasoning prefix also resets.
-        if len(context) != state.consumed + 1:
-            state.caches = None
-        unseen = context if state.caches is None else context[state.consumed :]
-        ids = torch.tensor(unseen, dtype=torch.long, device=device)
-        offsets = torch.tensor([0, len(context)], dtype=torch.int32)
-        logits, state.caches = self.model.forward_cached(
-            ids, offsets, state.caches, host_tokens=unseen
-        )
-        state.consumed = len(context)
+        if state.caches is None or len(context) <= state.consumed:
+            ids = torch.tensor(context, dtype=torch.long, device=device)
+            offsets = torch.tensor([0, len(context)], dtype=torch.int32)
+            logits, state.caches = self.model.forward_cached(
+                ids, offsets, None, host_tokens=context
+            )
+            state.consumed = len(context)
+            return logits[-1]
+        # Cached attention advances one token per call; when FINAL is inserted
+        # after the last sampled token, step through the two unseen tokens
+        # incrementally instead of discarding the entire prefix cache.
+        logits = None
+        while state.consumed < len(context):
+            token = [context[state.consumed]]
+            ids = torch.tensor(token, dtype=torch.long, device=device)
+            offsets = torch.tensor([0, state.consumed + 1], dtype=torch.int32)
+            logits, state.caches = self.model.forward_cached(
+                ids, offsets, state.caches, host_tokens=token
+            )
+            state.consumed += 1
         return logits[-1]
 
-    def _step(self, prefix, tokens, state):
-        token = int(self._next_logits(prefix, tokens, state).argmax())
-        tokens.append(token)
+    def _expand(self, token: int) -> tuple[int, ...]:
         if token >= CHESS_VOCAB_SIZE:
             return self.dictionary.expansion(token)
         return (token,)
 
-    def _reason(self, prefix, tokens, budget, state):
-        for count in range(1, budget + 1):
-            expanded = self._step(prefix, tokens, state)
-            if FINAL in expanded:
-                return count, False, "end" if END in expanded else "answer_budget"
-            if END in expanded:
-                return count, False, "end_before_final"
-        tokens.append(FINAL)
-        return budget, True, "answer_budget"
+    def _step(
+        self,
+        prefix,
+        tokens,
+        state,
+        *,
+        temperature=0.0,
+        top_p=1.0,
+        generator=None,
+        allowed_tokens=None,
+    ):
+        logits = self._next_logits(prefix, tokens, state)
+        token = _sample_token(
+            logits,
+            temperature=temperature,
+            top_p=top_p,
+            generator=generator,
+            allowed_tokens=allowed_tokens,
+        )
+        tokens.append(token)
+        return token, self._expand(token)
+
+    def _make_generator(self, temperature, seed):
+        if temperature == 0.0 or seed is None:
+            return None
+        generator = torch.Generator(device="cpu")
+        generator.manual_seed(int(seed))
+        return generator
 
     @torch.inference_mode()
-    def decision_logits(self, fen, repetition=1, *, reasoning_tokens=0):
+    def decision_logits(
+        self,
+        fen,
+        repetition=1,
+        *,
+        reasoning_tokens=0,
+        temperature=0.0,
+        top_p=1.0,
+        seed=None,
+    ):
         """Return the root-decision logits after generating a reasoning prefix."""
         if reasoning_tokens < 0:
             raise ValueError("Require nonnegative reasoning tokens")
+        if temperature < 0.0:
+            raise ValueError("Require nonnegative temperature")
+        if not 0.0 < top_p <= 1.0:
+            raise ValueError("Require top_p in (0, 1]")
         self.model.eval()
         prefix = encode_root_board(fen, repetition).tolist()
         tokens = []
         state = _DecodeState()
-        _, _, stop = self._reason(prefix, tokens, reasoning_tokens, state)
+        generator = self._make_generator(temperature, seed)
+        stop = "answer_budget"
+        forced = True
+        for _ in range(reasoning_tokens):
+            _, expanded = self._step(
+                prefix,
+                tokens,
+                state,
+                temperature=temperature,
+                top_p=top_p,
+                generator=generator,
+            )
+            if FINAL in expanded:
+                forced = False
+                stop = "end" if END in expanded else "answer_budget"
+                break
+            if END in expanded:
+                forced = False
+                stop = "end_before_final"
+                break
+        if forced:
+            tokens.append(FINAL)
         if stop != "answer_budget":
             tokens = [FINAL]
             state = _DecodeState()
         return self._next_logits(prefix, tokens, state)
 
     @torch.inference_mode()
-    def generate(self, fen, repetition=1, *, reasoning_tokens=0, answer_tokens=128):
-        """Greedy cached decoding, with no masking or answer repair.
+    def stream(
+        self,
+        fen,
+        repetition=1,
+        *,
+        reasoning_tokens=0,
+        answer_tokens=128,
+        temperature=0.0,
+        top_p=1.0,
+        seed=None,
+        legal_decision=False,
+    ):
+        """Stream decoded tokens step by step; the final yielded step carries ``Generation``.
 
         Budgets count model calls, not expanded atoms. The answer allowance
         counts tokens after FINAL. A model-emitted FINAL consumes a reasoning
         call; inserting FINAL at the limit consumes no call. END is never forced.
+        When ``legal_decision`` is true, the root decision token immediately
+        following FINAL is masked to legal board moves (without masking reasoning
+        or subsequent answer tokens).
         """
         if reasoning_tokens < 0 or answer_tokens < 1:
             raise ValueError(
                 "Require nonnegative reasoning and positive answer budgets"
             )
+        if temperature < 0.0:
+            raise ValueError("Require nonnegative temperature")
+        if not 0.0 < top_p <= 1.0:
+            raise ValueError("Require top_p in (0, 1]")
+        legal_tokens = legal_root_move_tokens(fen) if legal_decision else None
         prefix = encode_root_board(fen, repetition).tolist()
-        tokens = []
+        tokens: list[int] = []
+        reasoning_count = 0
         answer_count = 0
         self.model.eval()
         started = time.monotonic()
         state = _DecodeState()
+        generator = self._make_generator(temperature, seed)
 
-        reasoning_count, forced, stop = self._reason(
-            prefix, tokens, reasoning_tokens, state
-        )
-        if stop == "answer_budget":
-            for _ in range(answer_tokens):
-                expanded = self._step(prefix, tokens, state)
-                answer_count += 1
+        def finish(stop, forced):
+            return Generation(
+                tokens=list(tokens),
+                answer=parse_answer(tokens, self.dictionary, fen, repetition),
+                reasoning_tokens=reasoning_count,
+                answer_tokens=answer_count,
+                generated_tokens=reasoning_count + answer_count,
+                forced_final=forced,
+                stop=stop,
+                seconds=time.monotonic() - started,
+                expanded_atoms=len(decode(tokens, self.dictionary)),
+            )
+
+        forced = False
+        stop = "answer_budget"
+        decision_pending = False
+        for count in range(1, reasoning_tokens + 1):
+            token, expanded = self._step(
+                prefix,
+                tokens,
+                state,
+                temperature=temperature,
+                top_p=top_p,
+                generator=generator,
+            )
+            reasoning_count = count
+            if FINAL in expanded:
                 if END in expanded:
                     stop = "end"
-                    break
-        return Generation(
-            tokens=tokens,
-            answer=parse_answer(tokens, self.dictionary, fen, repetition),
-            reasoning_tokens=reasoning_count,
-            answer_tokens=answer_count,
-            generated_tokens=reasoning_count + answer_count,
-            forced_final=forced,
-            stop=stop,
-            seconds=time.monotonic() - started,
-            expanded_atoms=len(decode(tokens, self.dictionary)),
-        )
+                    yield StreamStep(
+                        token=token,
+                        atoms=expanded,
+                        phase="final",
+                        forced=False,
+                        reasoning_tokens=reasoning_count,
+                        answer_tokens=0,
+                        done=True,
+                        generation=finish(stop, False),
+                    )
+                    return
+                decision_pending = expanded[-1] == FINAL
+                yield StreamStep(
+                    token=token,
+                    atoms=expanded,
+                    phase="final",
+                    forced=False,
+                    reasoning_tokens=reasoning_count,
+                    answer_tokens=0,
+                )
+                break
+            if END in expanded:
+                stop = "end_before_final"
+                yield StreamStep(
+                    token=token,
+                    atoms=expanded,
+                    phase="reasoning",
+                    forced=False,
+                    reasoning_tokens=reasoning_count,
+                    answer_tokens=0,
+                    done=True,
+                    generation=finish(stop, False),
+                )
+                return
+            yield StreamStep(
+                token=token,
+                atoms=expanded,
+                phase="reasoning",
+                forced=False,
+                reasoning_tokens=reasoning_count,
+                answer_tokens=0,
+            )
+        else:
+            forced = True
+            decision_pending = True
+            tokens.append(FINAL)
+            yield StreamStep(
+                token=FINAL,
+                atoms=(FINAL,),
+                phase="final",
+                forced=True,
+                reasoning_tokens=reasoning_count,
+                answer_tokens=0,
+            )
+
+        for step_idx in range(1, answer_tokens + 1):
+            allowed = legal_tokens if (legal_decision and decision_pending) else None
+            token, expanded = self._step(
+                prefix,
+                tokens,
+                state,
+                temperature=temperature,
+                top_p=top_p,
+                generator=generator,
+                allowed_tokens=allowed,
+            )
+            decision_pending = False
+            answer_count = step_idx
+            hit_end = END in expanded
+            is_last = hit_end or step_idx == answer_tokens
+            if hit_end:
+                stop = "end"
+            yield StreamStep(
+                token=token,
+                atoms=expanded,
+                phase="answer",
+                forced=False,
+                reasoning_tokens=reasoning_count,
+                answer_tokens=answer_count,
+                done=is_last,
+                generation=finish(stop, forced) if is_last else None,
+            )
+            if hit_end:
+                return
+
+    @torch.inference_mode()
+    def generate(
+        self,
+        fen,
+        repetition=1,
+        *,
+        reasoning_tokens=0,
+        answer_tokens=128,
+        temperature=0.0,
+        top_p=1.0,
+        seed=None,
+        legal_decision=False,
+    ):
+        """Cached decoding with optional sampling and legal-move decision masking."""
+        last = None
+        for step in self.stream(
+            fen,
+            repetition,
+            reasoning_tokens=reasoning_tokens,
+            answer_tokens=answer_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            seed=seed,
+            legal_decision=legal_decision,
+        ):
+            last = step
+        assert last is not None and last.generation is not None
+        return last.generation
 
 
-def load_checkpoint(path, device="cpu"):
-    state = torch.load(path, map_location="cpu", weights_only=True)
-    if state["arch"] != PonderaModel.architecture:
-        raise ValueError(f"Unsupported checkpoint architecture: {state['arch']}")
-    model = PonderaModel(**state["model_config"])
-    model.load_state_dict(state["model_state_dict"])
-    identity = state.get("tokenizer_identity", {})
+def _build_predictor(config_meta, state_dict, identity, device):
+    arch = config_meta.get("arch")
+    if arch != PonderaModel.architecture:
+        raise ValueError(f"Unsupported checkpoint architecture: {arch}")
+    model_config = config_meta["model_config"]
+    model = PonderaModel(**model_config)
+    model.load_state_dict(state_dict)
     grammar = identity.get("grammar_version")
     if grammar != TRACE_GRAMMAR_VERSION:
         raise ValueError(
@@ -267,14 +540,78 @@ def load_checkpoint(path, device="cpu"):
             f" current root-frame encoding (grammar {TRACE_GRAMMAR_VERSION});"
             " serve it under the revision that produced it"
         )
-    dictionary = MergeDictionary(identity.get("merge_entries", ()))
+    entries = tuple(tuple(entry) for entry in identity.get("merge_entries", ()))
+    dictionary = MergeDictionary(entries)
     if model.vocab_size != CHESS_VOCAB_SIZE + len(dictionary):
         raise ValueError("Checkpoint vocabulary and merge entries disagree")
     model.bind_tokenizer(dictionary)
     metadata = {
-        key: state[key]
+        key: config_meta[key]
         for key in ("arch", "model_config", "update", "presented_documents")
-        if key in state
+        if key in config_meta
     }
-    metadata["tokenizer_identity"] = identity
+    metadata["tokenizer_identity"] = {**identity, "merge_entries": entries}
     return Predictor(model.to(device).eval(), dictionary, metadata)
+
+
+def _load_bundle_dir(directory: Path):
+    config_meta = json.loads((directory / CONFIG_FILE).read_text())
+    identity = json.loads((directory / TOKENIZER_FILE).read_text())
+    state_dict = load_safetensors(str(directory / WEIGHTS_FILE), device="cpu")
+    return config_meta, state_dict, identity
+
+
+def load_checkpoint(source, device="cpu", *, revision=None):
+    """Load a training ``.pth`` checkpoint, local safetensors directory, or HF Hub repo id."""
+    candidate = Path(source)
+    if candidate.is_dir():
+        config_meta, state_dict, identity = _load_bundle_dir(candidate)
+        return _build_predictor(config_meta, state_dict, identity, device)
+    if candidate.is_file():
+        state = torch.load(candidate, map_location="cpu", weights_only=True)
+        return _build_predictor(
+            state,
+            state["model_state_dict"],
+            state.get("tokenizer_identity", {}),
+            device,
+        )
+    repo_id = str(source)
+    if "/" not in repo_id:
+        raise FileNotFoundError(f"Checkpoint path not found: {source}")
+    config_path = Path(
+        hf_hub_download(repo_id=repo_id, filename=CONFIG_FILE, revision=revision)
+    )
+    tokenizer_path = Path(
+        hf_hub_download(repo_id=repo_id, filename=TOKENIZER_FILE, revision=revision)
+    )
+    weights_path = Path(
+        hf_hub_download(repo_id=repo_id, filename=WEIGHTS_FILE, revision=revision)
+    )
+    config_meta = json.loads(config_path.read_text())
+    identity = json.loads(tokenizer_path.read_text())
+    state_dict = load_safetensors(str(weights_path), device="cpu")
+    return _build_predictor(config_meta, state_dict, identity, device)
+
+
+def export_checkpoint(checkpoint, output_dir, *, dtype=torch.float32) -> Path:
+    """Export an inference-only safetensors + JSON bundle from a checkpoint."""
+    predictor = load_checkpoint(checkpoint, device="cpu")
+    target = Path(output_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    tensors = {
+        name: tensor.detach().to(device="cpu", dtype=dtype).contiguous()
+        for name, tensor in predictor.model.state_dict().items()
+    }
+    save_safetensors(tensors, str(target / WEIGHTS_FILE))
+    config_meta = {
+        key: predictor.metadata[key]
+        for key in ("arch", "model_config", "update", "presented_documents")
+        if key in predictor.metadata
+    }
+    (target / CONFIG_FILE).write_text(json.dumps(config_meta, indent=2) + "\n")
+    identity = dict(predictor.metadata["tokenizer_identity"])
+    identity["merge_entries"] = [list(entry) for entry in predictor.dictionary.entries]
+    identity["base_vocab_size"] = CHESS_VOCAB_SIZE
+    identity["vocab_size"] = predictor.model.vocab_size
+    (target / TOKENIZER_FILE).write_text(json.dumps(identity, indent=2) + "\n")
+    return target

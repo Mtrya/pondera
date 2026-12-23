@@ -1,5 +1,6 @@
 """Kimi Delta Attention with a packed kernel and an FP32 recurrence."""
 
+import importlib.util
 import math
 import os
 from dataclasses import dataclass
@@ -8,9 +9,11 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from pondera.models.memory import RecurrentAttention
+from pondera.models.memory import HAS_FLA, RecurrentAttention
 from pondera.models.softmax import RMSNorm
 from pondera.models.stack_topology import StackCursor, prepare_stack_kda_prefill
+
+HAS_TRITON = importlib.util.find_spec("triton") is not None
 
 
 def delta_recurrent(q, k, v, g, beta, initial_state=None):
@@ -71,8 +74,10 @@ def delta_attention(
         return chunk_kda(q, k, v, g, beta, chunks, disable_recompute), None
     # FLA recurrent decode is inference-only. Keep differentiable single-step
     # stack writes on the FP32 recurrence, even on accelerators.
-    if q.device.type in ("cuda", "npu") and not (
-        stack_step and torch.is_grad_enabled()
+    if (
+        HAS_FLA
+        and q.device.type in ("cuda", "npu")
+        and not (stack_step and torch.is_grad_enabled())
     ):
         from fla.ops.kda import chunk_kda, fused_recurrent_kda
 
@@ -122,7 +127,15 @@ def delta_attention(
 
 
 def _use_triton(x):
-    return x.device.type in ("cuda", "npu") or os.getenv("TRITON_INTERPRET") == "1"
+    if os.getenv("TRITON_INTERPRET") == "1":
+        return HAS_TRITON
+    if not HAS_TRITON or x.device.type not in ("cuda", "npu"):
+        return False
+    # Inference without the CUDA kernel extra stays on pure PyTorch to avoid
+    # runtime Triton compilation on minimal GPU hosts.
+    if x.device.type == "cuda" and not torch.is_grad_enabled() and not HAS_FLA:
+        return False
+    return True
 
 
 def _stack_reference(inputs, plan):

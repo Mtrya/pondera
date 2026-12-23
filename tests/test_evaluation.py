@@ -130,3 +130,14 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(result.games, 2)
             self.assertTrue((root / "match/result.json").is_file())
             self.assertTrue((root / "match/games.pgn").is_file())
+            h2h = run_match(
+                checkpoint,
+                output_dir=root / "h2h",
+                games=2,
+                concurrency=1,
+                openings=openings,
+                reasoning_tokens=1,
+                opponent_checkpoint=checkpoint,
+                opponent_reasoning_tokens=0,
+            )
+            self.assertEqual(h2h.games, 2)
