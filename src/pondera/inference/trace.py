@@ -550,7 +550,10 @@ def _build_predictor(config_meta, state_dict, identity, device):
         for key in ("arch", "model_config", "update", "presented_documents")
         if key in config_meta
     }
-    metadata["tokenizer_identity"] = {**identity, "merge_entries": entries}
+    metadata["tokenizer_identity"] = {
+        **identity,
+        "merge_entries": [list(entry) for entry in dictionary.entries],
+    }
     return Predictor(model.to(device).eval(), dictionary, metadata)
 
 

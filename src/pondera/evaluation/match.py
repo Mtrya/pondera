@@ -185,12 +185,18 @@ def run_match(
             "option.Hash=16",
         ]
 
+    if sf_movetime is not None and sf_elo is not None:
+        engine_a.append(f"tc={tc}")
+        each_tc = []
+    else:
+        each_tc = [f"tc={tc}"]
+
     command = [
         str(fastchess),
         *engine_a,
         *engine_b,
         "-each",
-        f"tc={tc}",
+        *each_tc,
         "timemargin=1000",
         "-rounds",
         str(games // 2),
