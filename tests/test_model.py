@@ -499,21 +499,9 @@ class LoopExecutionTests(unittest.TestCase):
         for expected, observed in zip(original.parameters(), recomputed.parameters()):
             torch.testing.assert_close(expected.grad, observed.grad, rtol=0, atol=0)
 
-    def test_override_repetitions_and_internals(self):
+    def test_loop_internals(self):
         torch.manual_seed(14)
         ids, cu = packed_ids()
-        model = self.routed_model(2, seed=14).eval()
-        for repetitions in (1, 3):
-            model.override_repetitions(repetitions)
-            with torch.no_grad():
-                full = model(ids, cu)
-                steps = self.decode_steps(model, ids, cu)
-            torch.testing.assert_close(full, steps, rtol=1e-3, atol=1e-4)
-
-        non_looped = self.routed_model(1, seed=14).eval()
-        with self.assertRaises(ValueError):
-            non_looped.override_repetitions(2)
-
         internals_model = self.routed_model(2, seed=14).eval()
         with torch.no_grad():
             expected = internals_model(ids, cu)

@@ -1,8 +1,12 @@
 """Packed short convolutions and incremental state for recurrent attention."""
 
+import importlib.util
+
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+HAS_FLA = importlib.util.find_spec("fla") is not None
 
 
 def convolution_step(x, weight, history):
@@ -19,7 +23,7 @@ class CausalConvolution(nn.Conv1d):
 
     def forward(self, x, prepared, *, weight=None):
         cu_cpu, cu_device, _ = prepared
-        if x.device.type in ("cuda", "npu"):
+        if HAS_FLA and x.device.type in ("cuda", "npu"):
             from fla.modules.causal_conv1d import causal_conv1d
 
             output, _ = causal_conv1d(

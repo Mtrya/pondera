@@ -16,9 +16,7 @@ from pondera.inference.trace import load_checkpoint
 
 
 @torch.inference_mode()
-def evaluate_loss(
-    checkpoint, packed, *, device="cpu", batch_tokens=131072, loop_repetitions=None
-):
+def evaluate_loss(checkpoint, packed, *, device="cpu", batch_tokens=131072):
     if device.startswith("npu"):
         importlib.import_module("torch_npu")
     rank = dist.get_rank() if dist.is_initialized() else 0
@@ -31,7 +29,7 @@ def evaluate_loss(
         device = f"{target.type}:{index}"
         getattr(torch, target.type).set_device(device)
     started = time.monotonic()
-    predictor = load_checkpoint(checkpoint, device, loop_repetitions=loop_repetitions)
+    predictor = load_checkpoint(checkpoint, device)
     documents = PackedDocuments(packed)
     identity = predictor.metadata["tokenizer_identity"]
     for key in (
@@ -114,7 +112,6 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--batch-tokens", type=int, default=131072)
-    parser.add_argument("--loop-repetitions", type=int)
     args = parser.parse_args()
     if args.output.exists():
         parser.error("Use a new output directory")
@@ -129,7 +126,6 @@ def main():
             args.packed,
             device=args.device,
             batch_tokens=args.batch_tokens,
-            loop_repetitions=args.loop_repetitions,
         )
     finally:
         if distributed:

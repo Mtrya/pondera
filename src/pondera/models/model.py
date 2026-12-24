@@ -132,28 +132,6 @@ class PonderaModel(nn.Module):
                 self.loop_exit_messages[key] = exit_message
             position += 2 * size
 
-    def override_repetitions(self, repetitions):
-        if (
-            type(repetitions) is not int
-            or repetitions < 1
-            or len(self.loop_segments) != 1
-        ):
-            raise ValueError(
-                "A positive repetition override requires exactly one segment with an explicit repeat"
-            )
-        index = self.loop_segments[0]
-        if repetitions > 1 and (
-            self.loop_messages is None or str(index) not in self.loop_messages
-        ):
-            raise ValueError(
-                "Repeated execution requires a segment trained with repeat > 1"
-            )
-        self.repetitions = (
-            *self.repetitions[:index],
-            repetitions,
-            *self.repetitions[index + 1 :],
-        )
-
     @property
     def needs_tokenizer(self) -> bool:
         return bool(self.navigation or self.kda_stack_heads)
