@@ -29,6 +29,7 @@ from pondera.chess.vocabulary import (
 )
 from pondera.data.trace import TRACE_GRAMMAR_VERSION
 from pondera.models import PonderaModel
+from pondera.models.decode import StaticDecoder
 
 WEIGHTS_FILE = "model.safetensors"
 CONFIG_FILE = "config.json"
@@ -221,6 +222,7 @@ class StreamStep:
 class _DecodeState:
     caches: tuple | None = None
     consumed: int = 0
+    max_total_tokens: int | None = None
 
 
 @dataclass
@@ -228,15 +230,46 @@ class Predictor:
     model: torch.nn.Module
     dictionary: MergeDictionary
     metadata: dict
+    _decoder: StaticDecoder | None = field(default=None, init=False, repr=False)
 
     @classmethod
     def from_pretrained(cls, source, device="cpu", *, revision=None):
         """Load a predictor from a local checkpoint, export directory, or HF repo id."""
         return load_checkpoint(source, device=device, revision=revision)
 
+    def enable_fast_decode(
+        self,
+        *,
+        dtype: torch.dtype | None = None,
+        max_seq_len: int = 2048,
+        max_slots: int = 128,
+        cudagraph: bool = True,
+    ):
+        """Attach a fused static-buffer single-token decoder to this predictor."""
+        self.model.eval()
+        decoder = StaticDecoder(
+            self.model, dtype=dtype, max_seq_len=max_seq_len, max_slots=max_slots
+        )
+        if cudagraph and decoder.device.type == "cuda":
+            decoder.compile(mode=None, cudagraph=True)
+        self._decoder = decoder
+        return self
+
     def _next_logits(self, prefix, tokens, state):
-        device = next(self.model.parameters()).device
         context = prefix + tokens
+        if self._decoder is not None:
+            if state.consumed == 0 or len(context) <= state.consumed:
+                logits = self._decoder.prefill(
+                    context, max_total_tokens=state.max_total_tokens
+                )
+                state.consumed = len(context)
+                return logits
+            logits = None
+            while state.consumed < len(context):
+                logits = self._decoder.step(context[state.consumed])
+                state.consumed += 1
+            return logits
+        device = next(self.model.parameters()).device
         if state.caches is None or len(context) <= state.consumed:
             ids = torch.tensor(context, dtype=torch.long, device=device)
             offsets = torch.tensor([0, len(context)], dtype=torch.int32)
@@ -314,7 +347,7 @@ class Predictor:
         self.model.eval()
         prefix = encode_root_board(fen, repetition).tolist()
         tokens = []
-        state = _DecodeState()
+        state = _DecodeState(max_total_tokens=len(prefix) + reasoning_tokens + 4)
         generator = self._make_generator(temperature, seed)
         stop = "answer_budget"
         forced = True
@@ -379,7 +412,9 @@ class Predictor:
         answer_count = 0
         self.model.eval()
         started = time.monotonic()
-        state = _DecodeState()
+        state = _DecodeState(
+            max_total_tokens=len(prefix) + reasoning_tokens + answer_tokens + 4
+        )
         generator = self._make_generator(temperature, seed)
 
         def finish(stop, forced):

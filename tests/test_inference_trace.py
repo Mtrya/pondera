@@ -500,6 +500,68 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(first.tokens, second.tokens)
         self.assertTrue(first.answer.move_legal)
 
+    def test_fast_decode_matches_full_forward_and_grows_buffers(self):
+        torch.manual_seed(641)
+        dictionary = MergeDictionary([(BACK, VALUE + 10)])
+        prefix = encode_board(rules.STARTING_FEN).tolist()
+        e4, e5, c5, back = move("e2e4"), move("e7e5"), move("c7c5"), CHESS_VOCAB_SIZE
+        trace = [e4, e5, back, c5, RESET, e4, FINAL, e4, VALUE + 10, END]
+        document = torch.tensor(prefix + trace)
+        model = PonderaModel(
+            segments=[
+                {"blocks": [{"attention": "kda", "group_end": True}]},
+                {
+                    "repeat": 2,
+                    "blocks": [
+                        "kda",
+                        {"attention": "softmax", "navigation": True, "group_end": True},
+                    ],
+                },
+                {"blocks": [{"attention": "softmax", "group_end": True}]},
+            ],
+            block_attn_res=True,
+            kda_stack_heads=1,
+            factorized_move_head=True,
+            hidden_size=16,
+            intermediate_size=32,
+            num_heads=2,
+            num_kv_heads=1,
+            vocab_size=CHESS_VOCAB_SIZE + 1,
+        ).eval()
+        model.bind_tokenizer(dictionary)
+        for read in model.depth_reads:
+            read.query.data.normal_(std=0.15)
+        model.navigation["2"].query.data.normal_(std=0.25)
+
+        with torch.inference_mode():
+            expected = model(document, [0, len(document)])
+            fast = Predictor(model, dictionary, {}).enable_fast_decode(
+                dtype=torch.float32, max_seq_len=8, max_slots=4, cudagraph=False
+            )
+            state = _DecodeState(max_total_tokens=12)
+            # Step across prefill, BACK/RESET, forced FINAL gap, and dynamic growth.
+            for size in (0, 1, 2, 3, 4, 5, 7, 9, 10):
+                actual = fast._next_logits(prefix, trace[:size], state)
+                torch.testing.assert_close(
+                    actual, expected[len(prefix) + size - 1], atol=1e-4, rtol=1e-4
+                )
+
+            ref = Predictor(model, dictionary, {})
+            for budget in (0, 5):
+                g_ref = ref.generate(
+                    rules.STARTING_FEN,
+                    reasoning_tokens=budget,
+                    answer_tokens=4,
+                    legal_decision=True,
+                )
+                g_fast = fast.generate(
+                    rules.STARTING_FEN,
+                    reasoning_tokens=budget,
+                    answer_tokens=4,
+                    legal_decision=True,
+                )
+                self.assertEqual(g_fast.tokens, g_ref.tokens)
+
 
 if __name__ == "__main__":
     unittest.main()
